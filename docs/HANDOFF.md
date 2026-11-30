@@ -78,7 +78,7 @@
 
 ## 四、已实现的安全模型（四道防线，全部已验证）
 
-1. **设备白名单**：relay 对每个连接窥视 HTTP 头，要求签名设备 cookie `dshdev=<uuid>.<hmac>` 且注册表 status=allow，否则 403
+1. **设备白名单**：relay 对每个连接窥视 HTTP 头，要求签名设备 cookie `dshdev=<uuid>.<hmac>` 且注册表 status=allow，否则 403。配对有效期是**滚动窗口**（`DSH2PHONE_TTL_DAYS`，默认 30 天）：只看 `lastSeen`，闲置超过窗口才要求重配；期间每次访问都会把设备 cookie 和 DSH cookie 一起续期（导航请求带快过期的 DSH cookie 时，relay 经控制面 `cookie.mint` 让 PC 现铸一枚，然后 302 回原地址下发两枚新 cookie）。XHR / WebSocket 升级 / 探活请求不参与续期，避免把数据面打断
 2. **token 公网作废**：带 `?token=` 的请求一律 403（token 只存在于局域网链路）
 3. **配对制**：`pair` 发起一次性配对码（5 分钟）→ 手机访问 /dsh-pair → relay 经控制面请求 PC 确认 → 通过后注册设备 + 下发设备 cookie + **铸造的 DSH cookie** → **200 返回“入口页”**（含“进入 DSH”按钮与“添加到主屏幕”提示，不再 302 自动跳转；落地页会 `history.replaceState` 去掉一次性 code，便于收藏/加桌面）。`/dsh-pair` 同时是已配对设备的入口页：带有效 `dshdev` 时直接显示入口页；无 code 且未配对时显示“需要先配对”说明页；隧道离线时返回 503“电脑端连接中”而不是断连
 4. **管理/吊销**：devices 列表（名称/UA/最后在线/IP）、deny 即时拉黑、panic 全部吊销
@@ -95,12 +95,15 @@
 ### relay 控制面协议（JSON text 帧；数据面二进制帧 = [4B streamId BE][payload]）
 
 ```
-→ {t:"hello", key, mode?: "admin"}          ← mode=admin 是管理连接（不动数据面）
+→ {t:"hello", key, mode?: "admin", idleDays?}  ← mode=admin 是管理连接（不动数据面）；
+                                                 idleDays = 配对有效期的滚动窗口（DSH2PHONE_TTL_DAYS）
 ← {t:"hello.ok", mode}
 → {t:"pair.start"}                           ← 管理连接发起
 ← {t:"pair.session", code, expiresAt}        ← 码由 relay 生成
 ← {t:"pair.request", reqId, code, ua, ip, existing?}  ← 需 PC 确认；existing={id,name} 表示该浏览器已配对，确认后复用条目（不新增）
 → {t:"pair.response", reqId, approved, device:{id,name}, dshCookie}   ← dshCookie 是完整 Set-Cookie 字符串
+→ {t:"cookie.mint", reqId}                   ← relay：手机上的 DSH cookie 快过期了，要一枚新的
+← {t:"cookie", reqId, dshCookie, expiresAt}  ← PC 现铸（失败时回 {error}，relay 冷却 60s 后照常转发）
 ← {t:"ok"} / 手机收到 303 + 两枚 cookie → 302 /dsh/
 → {t:"devices.list"} ← {t:"devices", devices:[...]}
 → {t:"devices.set", id, status:"allow"|"deny"} / {t:"devices.remove", id} / {t:"devices.panic"}
@@ -155,7 +158,7 @@ profile 里记录为 `"dsh2phone": "link:<REPO_DIR>/dsh2phone-dsh-plugin"`，行
 | `PUBLIC_PAIR_URL` | `https://…/dsh-pair`（二维码内容 = 此地址 + `?code=…`） |
 | `DSH_TUNNEL_KEY` | relay 共享密钥（优先；也可用 `DSH2PHONE_KEY_FILE` 指向文件） |
 | `DSH_AUTHORITY` | `127.0.0.1:43120`（= DSH 看到的 Host 头，不要跟公网域名改） |
-| `DSH2PHONE_TTL_DAYS` | `30`（铸造 cookie 的有效期） |
+| `DSH2PHONE_TTL_DAYS` | `30`（配对有效期：闲置这么多天失效，滚动窗口；也是每枚 cookie 的寿命） |
 | `DSH_CREDENTIALS_FILE` | 留空 = `~/.dsh/.credentials.yaml` |
 | `DSH_APP_DIR` | DSH Desktop 安装目录（解析 `@deepseek-ai/*` 原生副本） |
 | `DSH2PHONE_ALLOW_INVALID_CERT` | `1` = 跳过 relay 证书校验（仅 IP 应急） |
@@ -200,6 +203,7 @@ profile 里记录为 `"dsh2phone": "link:<REPO_DIR>/dsh2phone-dsh-plugin"`，行
 | `plugin-host-identity-check.mjs` | Remote 标记 + 网关签名规则（默认值/解构/rest 直接 FAIL） |
 | `plugin-health-rpc.mjs` | 不经浏览器直接调 `dsh2phone/healthCheck`，打印网关报错或健康报告（`--refresh` 强制全量） |
 | `gate-repro.mjs` | 门禁逻辑离线复现（生产密钥 + 注册表副本 + 假隧道） |
+| `relay-rolling-check.mjs` | 滚动有效期：闲置过期 403 / 导航到期 302 续期（两枚 cookie）/ 续期后放行 / XHR 与 WS 升级不被打断 |
 
 ### 附带修复：relay 门禁的重大 bug（本次已修并部署）
 

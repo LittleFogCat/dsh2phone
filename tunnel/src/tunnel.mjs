@@ -25,6 +25,9 @@ const TUNNEL_KEY = env("DSH_TUNNEL_KEY", "");
 const UPSTREAM_HOST = env("UPSTREAM_HOST", "127.0.0.1");
 const UPSTREAM_PORT = Number(env("UPSTREAM_PORT", "43120"));
 const PUBLIC_PAIR_URL = env("PUBLIC_PAIR_URL", "");
+// 配对有效期（滚动窗口）：cookie 寿命 = 闲置窗口。relay 靠 hello 里的这个值
+// 判断“多久没用就失效”，并据此决定什么时候续期。
+const TTL_DAYS = Number(env("DSH2PHONE_TTL_DAYS", "30"));
 // LAN direct edge (see lan-edge.mjs): on by default; the phone only uses it
 // when the relay hands out the address AND the LAN probe succeeds.
 const LAN_EDGE_ENABLED = !/^(0|false|no|off)$/iu.test(String(env("DSH2PHONE_LAN_EDGE", "1")).trim());
@@ -190,7 +193,7 @@ async function runTunnel() {
     }, 15_000);
     ws.on("ping", () => { lastInbound = Date.now(); });
     ws.on("pong", () => { lastInbound = Date.now(); });
-    ws.on("open", () => ws.send(JSON.stringify({ t: "hello", key: TUNNEL_KEY })));
+    ws.on("open", () => ws.send(JSON.stringify({ t: "hello", key: TUNNEL_KEY, idleDays: TTL_DAYS })));
     ws.on("message", (data, isBinary) => {
       lastInbound = Date.now();
       if (!online) {
@@ -238,6 +241,16 @@ async function runTunnel() {
       } else if (msg.t === "devices") {
         // 白名单实时同步：配对 / allow / deny / remove / panic 都会广播到这里。
         updateDeviceCache(msg.devices);
+      } else if (msg.t === "cookie.mint") {
+        // relay 发现手机上的 DSH cookie 快过期了，要一枚新的（只有 PC 有密钥）。
+        // 铸造失败就把原因回过去，relay 会照常转发、由 DSH 自己拒绝旧 cookie。
+        try {
+          const cookie = mintDshCookie({ ttlDays: TTL_DAYS });
+          ws.send(JSON.stringify({ t: "cookie", reqId: msg.reqId, dshCookie: cookie.setCookie, expiresAt: cookie.expiresAt }));
+        } catch (err) {
+          log("cookie mint failed:", err?.message ?? err);
+          ws.send(JSON.stringify({ t: "cookie", reqId: msg.reqId, error: err?.message ?? String(err) }));
+        }
       } else if (msg.t === "device.registered") {
         log(`🔔 新设备已配对: ${msg.device?.name} (${String(msg.device?.id).slice(0, 8)})`);
       }
@@ -294,7 +307,7 @@ function runPair() {
       if (type === "ready") {
         // mint the DSH cookie up-front so failures surface before the QR shows
         try {
-          const cookie = mintDshCookie();
+          const cookie = mintDshCookie({ ttlDays: TTL_DAYS });
           log("minted DSH cookie for authority:", dshAuthority(), `(name ${cookie.name.slice(0, 18)}…)`);
         } catch (err) {
           console.error("[tunnel] 无法铸造 DSH cookie:", err.message);
@@ -336,7 +349,7 @@ function runPair() {
             setTimeout(() => process.exit(0), 120_000);
           }
           const device = approved ? { id: randomUUID(), name } : undefined;
-          const dshCookie = approved ? mintDshCookie().setCookie : undefined;
+          const dshCookie = approved ? mintDshCookie({ ttlDays: TTL_DAYS }).setCookie : undefined;
           ws.send(JSON.stringify({ t: "pair.response", reqId: msg.reqId, approved, device, dshCookie }));
           if (!approved) log("已拒绝");
           break;

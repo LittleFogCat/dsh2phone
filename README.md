@@ -182,7 +182,7 @@ CLI 备用：`node tunnel/src/tunnel.mjs pair`（二维码打在终端 + Y/n 确
 | `DSH2PHONE_ALLOW_INVALID_CERT` | `1` = 跳过 relay 证书校验（relay 用 IP 直连但证书是域名时，仅应急） |
 | `UPSTREAM_HOST` / `UPSTREAM_PORT` | 本机 DSH Web 服务，默认 `127.0.0.1:43120` |
 | `DSH_AUTHORITY` | DSH 看到的 Host 头，也是铸造 cookie 的 authority，**保持 `127.0.0.1:43120`** |
-| `DSH2PHONE_TTL_DAYS` | 铸造的 DSH cookie 有效期，默认 30 天 |
+| `DSH2PHONE_TTL_DAYS` | 配对有效期（滚动窗口）：设备闲置超过这么多天才失效，期间用过一次就自动续期；同时是每枚 DSH cookie 的寿命，默认 30 天 |
 | `DSH2PHONE_LAN_EDGE` | 局域网直连边缘开关，默认 `1`（`0` 关闭；详见下文“局域网直连”） |
 | `DSH2PHONE_LAN_PORT` | 局域网直连边缘监听端口，默认 `43220` |
 | `DSH_CREDENTIALS_FILE` | 留空 = `~/.dsh/.credentials.yaml`（只读其中的 browser-session secret） |

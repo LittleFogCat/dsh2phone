@@ -13,6 +13,18 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.7.0] - 2026-12-01
+
+### 变更
+
+- feat: 配对有效期改成**滚动窗口**——设备闲置超过 `DSH2PHONE_TTL_DAYS`（默认 30 天）才失效，期间用过一次就自动续期，不用重新扫码
+- feat(relay): 导航请求带快过期（或缺失）的 DSH cookie 时，经控制面 `cookie.mint` 让 PC 现铸一枚，302 回原地址并同时续上设备 cookie；XHR / WebSocket 升级 / 探活请求不参与续期
+- feat(relay): 设备 cookie 的 Max-Age 跟着窗口走（窗口 + 1 天），闲置过期返回 403「设备已闲置过期」
+- feat(protocol): `hello` 增加可选 `idleDays`（旧 tunnel 不带时按 30 天，行为不变）；新增 `cookie.mint` → `cookie` 控制面帧
+- fix(tunnel): 配对/续期铸造都用配置的 `ttlDays`（此前忽略该设置，恒为 30 天）
+- feat(ui): 设置项改名「闲置失效（天）」并加说明；健康检查失败时带上网关原始原因
+- test: 新增 `relay-rolling-check.mjs`（闲置过期 / 302 续期 / 续期后放行 / XHR 与 WS 不被打断）；`gate-repro.mjs` 改用端口探活，沙箱里也能跑
+
 ## [1.6.12] - 2026-11-30
 
 ### 变更

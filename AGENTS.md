@@ -44,7 +44,7 @@ python tools/redact_screenshots.py
 | `authority` 恒为 `127.0.0.1:43120` | `.env` `DSH_AUTHORITY`、`host.js`、`tools/*` | 它等于 DSH 看到的 Host 头；跟着公网域名改会导致铸造的 cookie 校验失败 |
 | nginx 固定 `Host: 127.0.0.1:43120` + `Origin ""` | `deploy/nginx/dsh.location` | DSH 的信任栅栏只认 loopback Host |
 | DSH cookie 格式（`v1.<body>.<sig>`，name = `dsh-auth-` + b64url(sha256(authority))） | `tunnel/src/dsh-cookie.mjs`、`dsh2phone-dsh-plugin/dsh-cookie.js` | 与 `@deepseek-ai/dsh-client-connection` 的实现逐字节对齐 |
-| relay 控制面帧类型（`hello`/`hello.ok`/`open`/`close`/`pair.*`/`devices.*`/`lan.announce`，二进制帧 `[4B streamId BE][payload]`） | `relay/src/relay.mjs`、`relay-admin.js` | 三端共用；改动要同时改 PC 隧道、插件、e2e 脚本 |
+| relay 控制面帧类型（`hello`（含 `idleDays`）/`hello.ok`/`open`/`close`/`pair.*`/`devices.*`/`lan.announce`/`cookie.mint`→`cookie`，二进制帧 `[4B streamId BE][payload]`） | `relay/src/relay.mjs`、`relay-admin.js` | 三端共用；改动要同时改 PC 隧道、插件、e2e 脚本 |
 | 设备 cookie `SameSite=Lax`、DSH cookie `SameSite=Strict` | `relay/src/relay.mjs` | 扫码是跨站顶层导航 |
 | `publicKeyUrl` 语义 = 二维码内容前缀 | — | 手机按它落 origin，决定了 cookie 复用范围 |
 
@@ -105,7 +105,7 @@ node tools/version-check.mjs                        # 自检：版本已升 / �
 
 | 改了什么 | 必跑 |
 |---|---|
-| `relay/src/relay.mjs`（门禁/配对） | `node tools/gate-repro.mjs` → `node tools/relay-dedupe-check.mjs` → `node tools/relay-pages-theme-check.mjs`；改了协议还要 `node tools/plugin-smoke.mjs` |
+| `relay/src/relay.mjs`（门禁/配对/续期） | `node tools/gate-repro.mjs` → `node tools/relay-rolling-check.mjs` → `node tools/relay-dedupe-check.mjs` → `node tools/relay-pages-theme-check.mjs`；改了协议还要 `node tools/plugin-smoke.mjs` |
 | `tunnel/*` | `node tools/plugin-smoke.mjs`（本地 relay + 假隧道全流程） |
 | `host.js` | `node tools/plugin-host-identity-check.mjs`（含网关签名规则）+ `plugin-config-check.mjs` + `plugin-smoke.mjs`；重启 Desktop 后用 `plugin-health-rpc.mjs` 确认网关能调通，再用 `plugin-gui-check.mjs` 看界面 |
 | `client.js` / 样式 | `plugin-gui-check.mjs`、`plugin-gui-entry-check.mjs`、`plugin-theme-check.mjs`（对比度） |

@@ -70,3 +70,4 @@ Thumbs.db
 .perf-*.mjs
 .tmp-*
 
+.relay-rolling-state/

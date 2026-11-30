@@ -163,7 +163,7 @@ const FIELD_LABELS = {
   publicKeyUrl: "配对地址 PUBLIC_PAIR_URL",
   tunnelKey: "隧道密钥 DSH_TUNNEL_KEY",
   authority: "authority DSH_AUTHORITY",
-  ttlDays: "有效期 DSH2PHONE_TTL_DAYS",
+  ttlDays: "闲置失效 DSH2PHONE_TTL_DAYS",
 };
 
 function issue(field, code, message) {
@@ -201,7 +201,7 @@ function configIssues(cfg) {
     issues.push(issue("authority", "invalid", "authority 形如 127.0.0.1:43120"));
   }
   if (!Number.isFinite(cfg.ttlDays) || cfg.ttlDays < 1 || cfg.ttlDays > 365) {
-    issues.push(issue("ttlDays", "invalid", "有效期需在 1–365 天之间"));
+    issues.push(issue("ttlDays", "invalid", "闲置失效需在 1–365 天之间"));
   }
   return issues;
 }

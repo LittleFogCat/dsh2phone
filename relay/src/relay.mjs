@@ -5,6 +5,13 @@
 //   - rejects public token usage (?token=) — the token is never valid here,
 //   - enforces the device allowlist: a valid `dshdev` cookie signed with the
 //     tunnel key AND status=allow is required, everything else gets 403,
+//   - expires devices by idle time: a device that has not been seen for
+//     `idleDays` (announced by the tunnel, = DSH2PHONE_TTL_DAYS) is refused and
+//     must pair again — so "配对有效期" is a rolling window, not a fixed date,
+//   - rolls both cookies: when a navigation arrives with a DSH cookie close to
+//     expiry (or missing), it asks the tunnel to mint a fresh one and answers a
+//     302 that sets device + DSH cookies, so an actively used phone never has
+//     to re-pair,
 //   - serves the pairing endpoint (/pair): consumes a one-time pairing code,
 //     asks the PC owner for confirmation through the control plane, and on
 //     approval registers the device and sets device + DSH cookies.
@@ -12,7 +19,8 @@
 //
 // Control plane (:3201, /tunnel for the PC tunnel, /tunnel?mode=admin style
 // hello for management connections, /healthz):
-//   text frames   JSON: hello/hello.ok/open/close/pair.*/devices.*/lan.announce
+//   text frames   JSON: hello/hello.ok/open/close/pair.*/devices.*/lan.announce/
+//                       cookie.mint → cookie
 //   binary frames [4B stream id BE][payload bytes]
 //
 // LAN direct: the tunnel announces a local HTTPS edge ({t:"lan.announce",
@@ -44,6 +52,21 @@ const PAIR_CONFIRM_TIMEOUT_MS = 120_000;
 const REGISTRY_PATH = join(STATE_DIR, "devices.json");
 const DEVICE_COOKIE = "dshdev";
 const HEADER_PEEK_CAP = 64 * 1024;
+const DAY_MS = 24 * 3600_000;
+// 配对有效期（滚动窗口）：由 tunnel 在 hello 里通告（= DSH2PHONE_TTL_DAYS）。
+// 旧 tunnel 不带这个字段时按 30 天算，行为与改动前一致。
+const DEFAULT_IDLE_DAYS = 30;
+const MAX_IDLE_DAYS = 365;
+// 续期要在到期前完成，否则手机端会先失效。窗口取寿命的 1/4（最多 1 天），
+// 这样 ttlDays 很小时也不会出现“刚续完又要续”的 302 循环。
+const RENEW_AHEAD_RATIO = 0.25;
+const COOKIE_MINT_TIMEOUT_MS = 3_000;
+// 旧 tunnel 不认识 cookie.mint（或不回包）时，别让每次导航都白等 3 秒：
+// 失败后冷却一分钟，期间照常转发、由 DSH 自己拒绝过期 cookie。
+const MINT_COOLDOWN_MS = 60_000;
+// 同一设备 30 秒内只续期一次：浏览器若把新 cookie 丢了（隐私模式、策略拦截），
+// 没有这道闸就会 302 无限循环。
+const RENEW_MIN_INTERVAL_MS = 30_000;
 
 if (!TUNNEL_KEY) {
   console.error("[relay] DSH_TUNNEL_KEY is required (docker env_file or .env)");
@@ -105,6 +128,131 @@ function parseDeviceCookie(cookieHeader) {
   return undefined;
 }
 
+// ---------- rolling validity (配对有效期 = 最近一次使用后 idleDays 天) ----------
+/** DSH cookie 的到期时间（只解码不验签：仅用来决定何时续期，真伪由 DSH 判定）。 */
+function dshCookieExpiry(cookieHeader) {
+  if (typeof cookieHeader !== "string") return undefined;
+  const headerValue = cookieHeader.replace(/^\s*cookie\s*:/iu, "");
+  for (const segment of headerValue.split(";")) {
+    const at = segment.indexOf("=");
+    if (at === -1 || !segment.slice(0, at).trim().startsWith("dsh-auth-")) continue;
+    const parts = segment.slice(at + 1).trim().split(".");
+    if (parts.length !== 3 || parts[0] !== "v1") continue;
+    try {
+      const json = Buffer.from(parts[1].replaceAll("-", "+").replaceAll("_", "/"), "base64").toString("utf8");
+      const payload = JSON.parse(json);
+      if (Number.isFinite(payload?.expiresAt)) return payload.expiresAt;
+    } catch { /* 畸形 cookie 当缺失处理，交给续期流程 */ }
+  }
+  return undefined;
+}
+
+/** 续期窗口：寿命的 1/4，最多 1 天。 */
+function renewalWindowMs() {
+  return Math.min(DAY_MS, (tunnelIdleDays * DAY_MS) * RENEW_AHEAD_RATIO);
+}
+
+function needsDshCookieRenewal(cookieHeader, now = Date.now()) {
+  if (now < mintCooldownUntil) return false;
+  const expiry = dshCookieExpiry(cookieHeader);
+  return expiry === undefined || expiry - now <= renewalWindowMs();
+}
+
+/** 闲置过期：lastSeen 早于窗口。老注册表没有时间戳时按“不过期”处理。 */
+function deviceIdleExpired(device, now = Date.now()) {
+  const last = Number(device?.lastSeen ?? device?.createdAt);
+  if (!Number.isFinite(last) || last <= 0) return false;
+  return now - last > tunnelIdleDays * DAY_MS;
+}
+
+/** 设备 cookie：Max-Age 跟着闲置窗口走（多留 1 天余量，续期永远发生在它过期之前）。 */
+function deviceCookieHeader(id, now = Date.now()) {
+  const maxAge = (tunnelIdleDays + 1) * 24 * 3600;
+  return `${DEVICE_COOKIE}=${deviceCookieValue(id)}; Max-Age=${maxAge}; Path=/; Expires=${new Date(now + maxAge * 1000).toUTCString()}; HttpOnly; SameSite=Lax`;
+}
+
+/** 302 到同一地址并下发新 cookie；浏览器跟随后带着新 cookie 重新进来。 */
+function redirectRespond(socket, location, cookies) {
+  const head = [
+    "HTTP/1.1 302 Found",
+    `location: ${location}`,
+    "cache-control: no-store",
+    "connection: close",
+    ...cookies.map((cookie) => `set-cookie: ${cookie}`),
+    "content-length: 0",
+    "",
+    "",
+  ].join("\r\n");
+  socket.end(head);
+}
+
+/** 向 tunnel 要一枚新铸的 DSH cookie（PC 才有密钥）。 */
+function requestDshCookie() {
+  if (tunnel?.readyState !== 1) return Promise.reject(new Error("tunnel offline"));
+  const reqId = `mint-${mintSeq++}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingMints.delete(reqId);
+      reject(new Error("tunnel mint timeout"));
+    }, COOKIE_MINT_TIMEOUT_MS);
+    pendingMints.set(reqId, { resolve, reject, timer });
+    try {
+      sendText({ t: "cookie.mint", reqId });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingMints.delete(reqId);
+      reject(err);
+    }
+  });
+}
+
+function rejectPendingMints(reason) {
+  for (const [reqId, pending] of pendingMints) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(reason));
+    pendingMints.delete(reqId);
+  }
+}
+
+/**
+ * 浏览器可见的地址：nginx 会把 /dsh 前缀剥掉再转发，回给浏览器的 location 必须
+ * 补回来（落地页的“进入 DSH”用的是同一个 PUBLIC_PREFIX）。直连数据面时路径已带
+ * 前缀，原样返回。
+ */
+function publicLocation(target) {
+  if (typeof target !== "string" || !target.startsWith("/") || /[\r\n]/u.test(target)) return undefined;
+  if (target === PUBLIC_PREFIX || target.startsWith(`${PUBLIC_PREFIX}/`)) return target;
+  return `${PUBLIC_PREFIX}${target}`;
+}
+
+/**
+ * 续期：向 tunnel 要一枚新 cookie，302 回原地址并同时续上设备 cookie。
+ * 返回 true 表示已经应答（调用方直接 return）；false 表示续不上，让请求照常转发。
+ */
+async function renewCookies(socket, device, target, cookieHeader) {
+  const location = publicLocation(target);
+  if (location === undefined) return false;
+  const now = Date.now();
+  if (now - (lastRenewAt.get(device.id) ?? 0) < RENEW_MIN_INTERVAL_MS) return false;
+  let minted;
+  try {
+    minted = await requestDshCookie();
+  } catch (err) {
+    mintCooldownUntil = Date.now() + MINT_COOLDOWN_MS;
+    console.log(`[relay] cookie renewal skipped: ${err?.message ?? err}`);
+    return false;
+  }
+  const expiresAt = Number(minted?.expiresAt);
+  const current = dshCookieExpiry(cookieHeader);
+  // 新 cookie 必须真的把到期时间往后推了，否则会 302 死循环（时钟偏差、ttl 太小）。
+  if (!Number.isFinite(expiresAt) || expiresAt - now <= renewalWindowMs()) return false;
+  if (current !== undefined && expiresAt <= current) return false;
+  lastRenewAt.set(device.id, now);
+  redirectRespond(socket, location, [deviceCookieHeader(device.id, now), minted.dshCookie]);
+  console.log(`[relay] cookies rolled for ${device.name ?? device.id.slice(0, 8)} (dsh expires ${new Date(expiresAt).toISOString()})`);
+  return true;
+}
+
 // ---------- tunnel / admin connections ----------
 /** @type {import("ws").WebSocket | null} */
 let tunnel = null;
@@ -117,6 +265,15 @@ const streams = new Map();
 let pendingPair = null; // { code, expiresAt, ws, timer }
 // LAN direct announcement from the tunnel (null = no edge / cleared).
 let tunnelLan = null;
+// 滚动有效期：tunnel 通告的闲置窗口（天），以及在途的 cookie.mint 请求。
+let tunnelIdleDays = DEFAULT_IDLE_DAYS;
+/** @type {Map<string, { resolve: (msg: any) => void, reject: (err: Error) => void, timer: NodeJS.Timeout }>} */
+const pendingMints = new Map();
+let mintSeq = 1;
+// 铸造失败后的冷却截止时间（见 MINT_COOLDOWN_MS）。
+let mintCooldownUntil = 0;
+/** 最近一次续期成功的时刻，按设备 id（见 RENEW_MIN_INTERVAL_MS）。 */
+const lastRenewAt = new Map();
 
 // LAN 直连通告只接受一个很小的固定结构；多余或畸形字段一律丢弃，
 // 避免把未经校验的内容塞进 /dsh-lan 响应。
@@ -147,6 +304,7 @@ function killTunnel(reason) {
   const dead = tunnel;
   tunnel = null;
   tunnelLan = null;
+  rejectPendingMints("tunnel dropped");
   for (const [id, sock] of streams) {
     sock.destroy();
     streams.delete(id);
@@ -341,9 +499,11 @@ async function handlePair(socket, target, ip, ua, cookieHeader) {
   // device gets the landing page without a code. With a code we fall through to
   // the confirmation round-trip, because only the PC can mint a fresh DSH cookie
   // — and the device identity is reused instead of registering a duplicate.
+  // 闲置过期的设备按“未配对”对待：落地页显示配对说明，重新扫码会刷新 lastSeen。
   const knownId = parseDeviceCookie(cookieHeader);
   const known = knownId !== undefined ? devices.get(knownId) : undefined;
-  if (known !== undefined && known.status === "allow" && !code) {
+  const knownUsable = known !== undefined && known.status === "allow" && !deviceIdleExpired(known);
+  if (knownUsable && !code) {
     known.lastSeen = Date.now();
     known.lastIp = ip;
     saveRegistry();
@@ -390,7 +550,8 @@ async function handlePair(socket, target, ip, ua, cookieHeader) {
     // SameSite=Lax (not Strict): the pairing link is opened as a top-level
     // navigation from the camera / another app, and a Strict cookie would not be
     // sent — the relay would see an anonymous request and register a duplicate.
-    `${DEVICE_COOKIE}=${deviceCookieValue(id)}; Max-Age=${30 * 24 * 3600}; Path=/; Expires=${new Date(Date.now() + 30 * 24 * 3600 * 1000).toUTCString()}; HttpOnly; SameSite=Lax`,
+    // Max-Age 跟着滚动窗口走（闲置 N 天才失效，不是配对日 + N 天）。
+    deviceCookieHeader(id),
   ];
   if (typeof answer.dshCookie === "string" && answer.dshCookie.length > 0 && answer.dshCookie.length < 4096) {
     cookies.push(answer.dshCookie);
@@ -423,8 +584,12 @@ const dataServer = net.createServer({ allowHalfOpen: true }, (conn) => {
   }
   let buffered = Buffer.alloc(0);
   let decided = false;
+  // 续期是异步的（要等 PC 回包）：等待期间到达的字节先攒着，不能丢。
+  /** @type {Buffer[]} */
+  let held = [];
+  const hold = (chunk) => { held.push(chunk); };
   conn.on("data", function onData(chunk) {
-    if (decided) return; // once piped, the stream handler owns data
+    if (decided) { held.push(chunk); return; }
     buffered = Buffer.concat([buffered, chunk]);
     const end = buffered.indexOf("\r\n\r\n");
     if (end === -1) {
@@ -433,12 +598,16 @@ const dataServer = net.createServer({ allowHalfOpen: true }, (conn) => {
     }
     decided = true;
     conn.removeListener("data", onData);
+    conn.on("data", hold);
+    void route(end);
+  });
+
+  async function route(end) {
     const headerText = buffered.subarray(0, end).toString("latin1");
     const requestLine = headerText.split("\r\n")[0] ?? "";
     const cookieHeader = headerText.split("\r\n").find((l) => /^cookie:/iu.test(l));
     const uaHeader = headerText.split("\r\n").find((l) => /^user-agent:/iu.test(l)) ?? "";
     const ua = uaHeader.slice(uaHeader.indexOf(":") + 1).trim();
-    const rest = buffered.subarray(end + 4);
 
     const [method, target] = requestLine.split(" ");
     if (method === "GET" && target?.startsWith("/pair")) {
@@ -460,6 +629,16 @@ const dataServer = net.createServer({ allowHalfOpen: true }, (conn) => {
       ));
       return;
     }
+    // 滚动有效期：闲置超过窗口就要求重新配对（不是配对日 + N 天）。
+    if (deviceIdleExpired(device)) {
+      const days = tunnelIdleDays;
+      console.log(`[relay] device idle-expired: ${device.name ?? device.id.slice(0, 8)} (${days}d)`);
+      httpRespond(conn, 403, "设备已闲置过期", denyPage(
+        `这台设备已经 ${days} 天没有使用，配对已自动失效。`,
+        "重新扫码配对即可继续使用；只要在有效期内用过一次，有效期就会自动续上。",
+      ));
+      return;
+    }
     device.lastSeen = Date.now();
     device.lastIp = ip;
     saveRegistry();
@@ -472,19 +651,35 @@ const dataServer = net.createServer({ allowHalfOpen: true }, (conn) => {
       return;
     }
 
+    // 滚动续期：页面导航带的是快过期（或缺失）的 DSH cookie 时，向 PC 要一枚
+    // 新的，302 回同一地址并同时续上设备 cookie。只对“导航”生效——XHR、
+    // WebSocket 升级、探活请求 302 会把它们弄坏。
+    const acceptHeader = headerText.split("\r\n").find((l) => /^accept:/iu.test(l)) ?? "";
+    const isNavigation = method === "GET"
+      && !/^upgrade:/imu.test(headerText)
+      && /\btext\/html\b/iu.test(acceptHeader);
+    if (isNavigation && needsDshCookieRenewal(cookieHeader)) {
+      const renewed = await renewCookies(conn, device, target, cookieHeader);
+      if (renewed) return;
+      // 续不上就照常转发：DSH 自己会拒绝过期 cookie，页面上的报错比空白页清楚。
+    }
+
     // approved — become a transparent byte pipe
     const id = nextStreamId++;
     streams.set(id, conn);
     sendText({ t: "open", id });
     // forward the ENTIRE peeked buffer (headers + any early body), not just the rest
     if (buffered.length > 0) sendData(id, buffered);
+    conn.removeListener("data", hold);
+    for (const chunk of held) sendData(id, chunk);
+    held = [];
     conn.on("data", (c) => sendData(id, c));
     // allowHalfOpen 下客户端 FIN 只会触发 end，不会触发 close；对已经进入代理
     // 阶段的连接，end 即视为客户端结束，通知远端关闭上游，避免泄漏半开连接。
     conn.on("end", () => { if (streams.delete(id)) sendText({ t: "close", id }); });
     conn.on("close", () => { if (streams.delete(id)) sendText({ t: "close", id }); });
     conn.on("error", () => { if (streams.delete(id)) sendText({ t: "close", id }); });
-  });
+  }
   conn.on("error", () => conn.destroy());
 });
 
@@ -519,6 +714,13 @@ controlServer.on("upgrade", (req, socket, head) => {
         } else {
           if (tunnel) killTunnel("replaced by new tunnel");
           tunnel = ws;
+          // 配对有效期的滚动窗口由 PC 侧配置决定（DSH2PHONE_TTL_DAYS），
+          // 随 hello 一起通告；旧 tunnel 不带这个字段时回落到 30 天。
+          const idleDays = Number(msg.idleDays);
+          tunnelIdleDays = Number.isFinite(idleDays) && idleDays >= 1
+            ? Math.min(MAX_IDLE_DAYS, Math.floor(idleDays))
+            : DEFAULT_IDLE_DAYS;
+          mintCooldownUntil = 0;
           ws.send(JSON.stringify({ t: "hello.ok", mode: "tunnel" }));
           tunnelPing = setInterval(() => {
             if (tunnel?.readyState !== 1) return;
@@ -557,6 +759,19 @@ controlServer.on("upgrade", (req, socket, head) => {
         }
         case "pair.response": {
           // consumed by the promise in pairRequest(); nothing to do here
+          break;
+        }
+        case "cookie": {
+          // 续期回包：只认还在等待的 reqId，超时/重复一律丢弃。
+          const pending = pendingMints.get(msg.reqId);
+          if (!pending) break;
+          pendingMints.delete(msg.reqId);
+          clearTimeout(pending.timer);
+          if (typeof msg.dshCookie === "string" && msg.dshCookie.length > 0 && msg.dshCookie.length < 4096) {
+            pending.resolve(msg);
+          } else {
+            pending.reject(new Error(msg.error ?? "tunnel returned no cookie"));
+          }
           break;
         }
         case "devices.list":
