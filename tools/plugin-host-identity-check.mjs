@@ -61,12 +61,55 @@ if (shell === undefined) {
   }
 }
 
+// 第二道：直接跑 DSH 自己的 srcDescriptor()（网关真正执行的那段代码），确认
+// 解析结果与上面的正则一致。拿不到网关实现时只跳过——正则那关仍然有效。
+async function vendorCheck() {
+  const gatewayPath = join(env("DSH_APP_DIR"), "node_modules/@deepseek-ai/dsh-api-gateway/lib/index.js");
+  let Gateway;
+  try {
+    Gateway = (await import(pathToFileURL(gatewayPath).href)).default;
+  } catch (err) {
+    return { skipped: `加载不了 dsh-api-gateway：${err?.message ?? err}` };
+  }
+  const build = Gateway?.prototype?.srcDescriptor;
+  if (typeof build !== "function") return { skipped: "网关没有 srcDescriptor（实现已变）" };
+  // srcDescriptor 只读 ctx.typert.local / ctx.typert.lookups / ctx.reflect.props。
+  const fakeThis = {
+    ctx: {
+      typert: { local: { get: () => undefined, hasSeen: () => false }, lookups: { definitions: () => [] } },
+      reflect: { props: {} },
+    },
+  };
+  const issues = [];
+  const parsed = {};
+  for (const Ctor of [plugin.Dsh2PhoneService, plugin.Dsh2PhoneDiagnostics].filter(Boolean)) {
+    const instance = Object.create(Ctor.prototype);
+    const binding = { service: instance, serviceKey: "dsh2phone", namespace: "dsh2phone" };
+    for (const marker of remoteMethods(instance)) {
+      const endpoint = `dsh2phone/${marker.method}`;
+      const key = `${Ctor.name}.${marker.method}`;
+      try {
+        const descriptor = build.call(fakeThis, binding, marker, marker.method, endpoint);
+        parsed[key] = descriptor.parameters.map((parameter) => parameter.wire);
+      } catch (err) {
+        if (err?.code === "gateway/signature-invalid") issues.push({ method: key, error: err.message });
+        else parsed[key] = `unavailable: ${err?.message ?? err}`;
+      }
+    }
+  }
+  return { issues, parsed };
+}
+
+const vendor = await vendorCheck();
+if (vendor.issues !== undefined) signatureIssues.push(...vendor.issues);
+
 console.log(JSON.stringify({
   apply: typeof plugin.apply,
   markers: markers.map((m) => m.method),
   extendsHostTypertRemoteService: prototype instanceof TypertRemoteService,
   signatures,
   signatureIssues,
+  vendor,
 }, null, 2));
 
 if (signatureIssues.length > 0) {
