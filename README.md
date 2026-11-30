@@ -21,6 +21,7 @@
 - **token 永不上公网**：带 `?token=` 的请求一律 403；DSH cookie 在本机铸造后随配对响应下发
 - **一次性配对**：5 分钟配对码 → 手机访问 `/dsh-pair` → 电脑端弹窗确认 → 注册设备并下发 cookie
 - **即时吊销**：设备列表 / 单台停用 / 删除 / 全部吊销（panic），对公网立即生效
+- **过期不迷路**：配对过期/授权失效时，手机看到的是「配对已过期，请重新配对」中文页（能自动续期就先 302 续期），不再是 DSH 那行英文 401
 - **穿透友好**：PC 只做出站 WSS，无需公网 IP、端口映射或反向代理到本机
 - **局域网直连**：手机与电脑同网时，App 自动改走 PC 上的局域网 HTTPS 边缘，不再绕公网 relay（证书指纹锁定，deny/panic 即时同步）
 - **可复现验证**：本地 relay + 假隧道 + 真 GUI 的端到端脚本都在 `tools/`
@@ -291,6 +292,7 @@ git tag v1.3.0 && git push origin v1.3.0             # 可选：打 tag
 | 手机 403"未知设备" | 设备是否已配对/被停用；relay 注册表 `state/devices.json` |
 | 手机 403"设备已被停用" | 插件设备页点"启用"，或 `tunnel.mjs allow <id>` |
 | 手机 503"电脑端连接中" | 隧道没在线：看 `tunnel.log` 是否有 `relay online`，服务器 `healthz` |
+| 手机只显示一行 `dsh web authentication required` | 旧 relay 把 DSH 的 401 原样透传了；新版会换成「配对已过期」页并先尝试自动续期。`node tools/deploy-relay.mjs --check` 看线上 md5，必要时重启 PC 隧道让 `cookie.mint` 生效 |
 | `pair.start` 超时 | `RELAY_URL` 是否可达（SNI 被重置时见 `docs/ip-emergency-plan.md`） |
 | 二维码是旧域名 | 改 `.env` 后要重装插件并禁用/启用一次（host 在进程内缓存配置） |
 | 扫码后重复新增设备 | 正常应去重；检查手机是否换了浏览器/UA |

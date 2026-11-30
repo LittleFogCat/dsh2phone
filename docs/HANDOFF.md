@@ -591,3 +591,31 @@ dex 里有 `makeCustomAnimation` 调用；签名证书与 1.3.4 同一张（`f55
 `latest.json`（18）、`dsh2phone-latest.apk` 均已替换；scp 后 md5 校验一致（`e94ca145…`），公网
 `/dsh2phone/latest.json` 返回 18，下载 APK 为 2 405 197 B 且 sha256 与 manifest 相符。手机端下次进入主页
 即提示升级，装完再退出网页应看到方向相反的 close 动效（手感仍待真机确认）。
+
+### 2026-12-01 relay：DSH 的 401 英文页换成「配对已过期」页
+
+**现象**：手机打开 `/dsh/` 只有一行小字 `dsh web authentication required; reopen the URL printed by dsh web.`
+（DSH 自己的 401 响应）。手机上既没有地址栏也没有任何出口，用户不知道该重新配对。
+
+**触发条件**：手机上的 `dsh-auth-*` cookie **还没到期**（所以按过期时间判断的续期逻辑不会触发），但 DSH
+已经不认它——签名密钥不符。常见来源：电脑端 DSH 重装/重置过密钥，或者 relay 还是旧版（旧版没有滚动续期，
+cookie 到期后直接透传 401）。DSH 只在 `authorizeIndex` / API 分发前回 401 + 一行纯文本，没有任何中文引导。
+
+**修复**（`relay/src/relay.mjs`）：
+
+1. 代理阶段对**导航请求**（GET + `Accept: text/html`，或 `Sec-Fetch-Mode: navigate`）窥视上游响应头
+   （最多 16 KB，只看第一块）：状态码 401 时不再把 DSH 的正文转给手机，而是先经控制面 `cookie.mint`
+   现铸一枚：
+   - 铸成功 → 302 回原地址并同时下发设备 cookie + 新 DSH cookie（用户无感，DSH 重启后第一次打开就恢复）；
+   - 铸不出来（旧 tunnel 不认 `cookie.mint`，或还在 60s 铸造冷却里）→ 返回 403「配对已过期」中文页：
+     含「重新配对」按钮（链接 `/dsh/pair?renew=1`）与三步说明；App 的 403 横幅也会同时出现。
+2. 非导航请求（XHR / WebSocket 升级）不参与，401 原样透传，避免把 HTML 塞给前端解析。
+3. `/dsh-pair?renew=1`：设备仍在白名单、只是 DSH cookie 失效时，不再显示「配对成功」，而是配对说明页。
+
+**验证**：`node tools/relay-rolling-check.mjs` 19/19（新增 6 项：401→302 续期 + 两枚 cookie、续期后放行、
+XHR 401 原样透传、铸不出来 → 403「配对已过期」/ 不含英文原文 / 有重新配对入口、`Sec-Fetch-Mode: navigate`
+也认作导航）；`gate-repro`、`relay-dedupe-check`、`plugin-smoke` 照常通过（沙箱里后两者按 AGENTS 的
+stdio "ignore" / `SMOKE_EXTERNAL_RELAY=1` 跑）。`relay-pages-theme-check` 需要 Edge 管道，沙箱里起不来，未重跑。
+
+**部署注意**：自动续期依赖 tunnel 支持 `cookie.mint` 并通告 `idleDays`。只更新 relay、不重启 tunnel 时，
+手机仍会看到「配对已过期」页（重新扫码即可恢复），但“打开就自动续期”要等 tunnel 重启后才生效。

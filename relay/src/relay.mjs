@@ -15,7 +15,12 @@
 //   - serves the pairing endpoint (/pair): consumes a one-time pairing code,
 //     asks the PC owner for confirmation through the control plane, and on
 //     approval registers the device and sets device + DSH cookies.
-//   - approved connections are then forwarded byte-transparently (unchanged).
+//   - approved connections are then forwarded byte-transparently (unchanged),
+//     except that a navigation answered with DSH's own 401 page is replaced by
+//     a Chinese "配对已过期，请重新配对" page — the raw one-liner is a dead end
+//     on a phone. When the tunnel can still mint, the page is pre-empted by a
+//     302 + fresh cookie instead (a stale cookie whose signature no longer
+//     matches never trips the expiry-based renewal).
 //
 // Control plane (:3201, /tunnel for the PC tunnel, /tunnel?mode=admin style
 // hello for management connections, /healthz):
@@ -309,6 +314,7 @@ function killTunnel(reason) {
     sock.destroy();
     streams.delete(id);
   }
+  sniffing.clear();
   try { dead.close(1011, reason); } catch { /* already closing */ }
   console.log(`[relay] tunnel dropped: ${reason}`);
 }
@@ -461,6 +467,19 @@ function waitingPage() {
 <p class="muted">二维码 5 分钟内有效；配对成功后本页会变成“进入 DSH”入口。</p>`);
 }
 
+/** DSH 拒绝了这台设备的浏览器 cookie：手机上看不到地址栏，只能给一条明路。 */
+function repairPage() {
+  return pageShell("配对已过期", `
+<p class="state">🔗</p>
+<h1>配对已过期</h1>
+<p>这台设备在电脑端的登录授权已经失效，需要重新配对一次。</p>
+<a class="enter" href="${PUBLIC_PREFIX}/pair?renew=1">重新配对</a>
+<div class="tip">
+  <h2>怎么重新配对</h2>
+  <p>在电脑上打开 DSH，点左下角账号菜单里的 <b>“配对手机”</b>，再用这台手机扫描弹出的二维码。</p>
+  <p>电脑端刚重启过的话，也可以直接刷新本页：授权会自动续上，不必重新扫码。</p>
+</div>`);
+}
 
 // ---------- pairing ----------
 function pairRequest(ws, code, { ua, ip, existing }) {
@@ -494,6 +513,9 @@ function pairRequest(ws, code, { ua, ip, existing }) {
 async function handlePair(socket, target, ip, ua, cookieHeader) {
   const u = new URL(target, "http://x");
   const code = u.searchParams.get("code") ?? "";
+  // “配对已过期”页上的按钮会带 ?renew=1：设备还在白名单里，但 DSH cookie 已经
+  // 不能用了，这里必须给配对说明，而不是再显示一次“配对成功”。
+  const renewRequested = u.searchParams.get("renew") === "1";
 
   // Already paired: /dsh-pair doubles as the phone's entry page, so a paired
   // device gets the landing page without a code. With a code we fall through to
@@ -503,7 +525,7 @@ async function handlePair(socket, target, ip, ua, cookieHeader) {
   const knownId = parseDeviceCookie(cookieHeader);
   const known = knownId !== undefined ? devices.get(knownId) : undefined;
   const knownUsable = known !== undefined && known.status === "allow" && !deviceIdleExpired(known);
-  if (knownUsable && !code) {
+  if (knownUsable && !code && !renewRequested) {
     known.lastSeen = Date.now();
     known.lastIp = ip;
     saveRegistry();
@@ -563,6 +585,68 @@ async function handlePair(socket, target, ip, ua, cookieHeader) {
   // Land on the entry page instead of redirecting: the user explicitly taps
   // "进入 DSH", and the page doubles as a bookmarkable entry point.
   pageRespond(socket, 200, landingPage(name), cookies.map((c) => "set-cookie: " + c));
+}
+
+// ---------- upstream response peek: replace DSH's own 401 page ----------
+// DSH answers an unusable browser cookie with one line of English plain text
+// ("dsh web authentication required; reopen the URL printed by dsh web."). On a
+// phone there is no address bar and no way forward, so a navigation that gets
+// that 401 is either repaired (mint a fresh cookie and 302 back) or replaced by
+// a Chinese re-pair page. This is the only path that fires for a cookie which
+// is still far from expiry but whose signature no longer verifies — DSH was
+// reinstalled / its secret rotated — because the expiry-based renewal above
+// never sees it.
+const RESPONSE_HEADER_CAP = 16 * 1024;
+/** @type {Map<number, { push: (chunk: Buffer) => void }>} */
+const sniffing = new Map();
+
+function sniffDshResponse({ id, socket, device, target, cookieHeader }) {
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let bytes = 0;
+  return {
+    push(chunk) {
+      chunks.push(chunk);
+      bytes += chunk.length;
+      // 响应头通常就在第一个数据块里；只有跨块时才拼接。
+      const head = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes);
+      const end = head.indexOf("\r\n\r\n");
+      if (end === -1) {
+        if (bytes <= RESPONSE_HEADER_CAP) return;
+        // 响应头大得离谱（不该发生）：放弃判断，原样转发。
+        sniffing.delete(id);
+        if (!socket.destroyed) socket.write(head);
+        return;
+      }
+      const statusLine = head.subarray(0, head.indexOf("\r\n")).toString("latin1");
+      const status = Number(/^HTTP\/\d(?:\.\d)? (\d{3})/u.exec(statusLine)?.[1] ?? 0);
+      sniffing.delete(id);
+      if (status === 401) {
+        void onDshAuthRejected({ id, socket, device, target, cookieHeader });
+        return;
+      }
+      if (!socket.destroyed) socket.write(head);
+    },
+  };
+}
+
+async function onDshAuthRejected({ id, socket, device, target, cookieHeader }) {
+  const label = device.name ?? device.id.slice(0, 8);
+  // 上游到此为止：让 PC 关掉这条流，DSH 的 401 正文不再转给手机。
+  if (streams.delete(id)) sendText({ t: "close", id });
+  if (socket.destroyed) return;
+  // 刚铸造失败过（多半是旧隧道不认 cookie.mint）：别再白等一次超时。
+  if (Date.now() >= mintCooldownUntil) {
+    try {
+      if (await renewCookies(socket, device, target, cookieHeader)) {
+        console.log(`[relay] dsh rejected cookie, rolled for ${label}`);
+        return;
+      }
+    } catch { /* 续期失败就落到提示页 */ }
+    if (socket.destroyed) return;
+  }
+  console.log(`[relay] dsh rejected cookie, re-pair page for ${label}`);
+  pageRespond(socket, 403, repairPage());
 }
 
 // ---------- data plane: peek, decide, then pipe ----------
@@ -654,19 +738,24 @@ const dataServer = net.createServer({ allowHalfOpen: true }, (conn) => {
     // 滚动续期：页面导航带的是快过期（或缺失）的 DSH cookie 时，向 PC 要一枚
     // 新的，302 回同一地址并同时续上设备 cookie。只对“导航”生效——XHR、
     // WebSocket 升级、探活请求 302 会把它们弄坏。
+    // Chrome / WebView 的顶层导航一定带 sec-fetch-mode: navigate；个别内置浏览器
+    // 不发 text/html 的 Accept，靠它兜底，免得 DSH 的 401 页漏到手机上。
     const acceptHeader = headerText.split("\r\n").find((l) => /^accept:/iu.test(l)) ?? "";
+    const fetchModeHeader = headerText.split("\r\n").find((l) => /^sec-fetch-mode:/iu.test(l)) ?? "";
     const isNavigation = method === "GET"
       && !/^upgrade:/imu.test(headerText)
-      && /\btext\/html\b/iu.test(acceptHeader);
+      && (/\btext\/html\b/iu.test(acceptHeader) || /\bnavigate\b/iu.test(fetchModeHeader));
     if (isNavigation && needsDshCookieRenewal(cookieHeader)) {
       const renewed = await renewCookies(conn, device, target, cookieHeader);
       if (renewed) return;
-      // 续不上就照常转发：DSH 自己会拒绝过期 cookie，页面上的报错比空白页清楚。
+      // 续不上就照常转发：上游若拒绝，下面的响应窥视会把它换成中文提示页。
     }
 
     // approved — become a transparent byte pipe
     const id = nextStreamId++;
     streams.set(id, conn);
+    // 导航请求多看一眼上游响应头（见 sniffDshResponse）。
+    if (isNavigation) sniffing.set(id, sniffDshResponse({ id, socket: conn, device, target, cookieHeader }));
     sendText({ t: "open", id });
     // forward the ENTIRE peeked buffer (headers + any early body), not just the rest
     if (buffered.length > 0) sendData(id, buffered);
@@ -676,9 +765,9 @@ const dataServer = net.createServer({ allowHalfOpen: true }, (conn) => {
     conn.on("data", (c) => sendData(id, c));
     // allowHalfOpen 下客户端 FIN 只会触发 end，不会触发 close；对已经进入代理
     // 阶段的连接，end 即视为客户端结束，通知远端关闭上游，避免泄漏半开连接。
-    conn.on("end", () => { if (streams.delete(id)) sendText({ t: "close", id }); });
-    conn.on("close", () => { if (streams.delete(id)) sendText({ t: "close", id }); });
-    conn.on("error", () => { if (streams.delete(id)) sendText({ t: "close", id }); });
+    conn.on("end", () => { sniffing.delete(id); if (streams.delete(id)) sendText({ t: "close", id }); });
+    conn.on("close", () => { sniffing.delete(id); if (streams.delete(id)) sendText({ t: "close", id }); });
+    conn.on("error", () => { sniffing.delete(id); if (streams.delete(id)) sendText({ t: "close", id }); });
   }
   conn.on("error", () => conn.destroy());
 });
@@ -736,6 +825,12 @@ controlServer.on("upgrade", (req, socket, head) => {
       if (isBinary) {
         if (data.length < 4) return;
         const id = data.readUInt32BE(0);
+        // 导航的响应先过嗅探器（判断 DSH 是否拒绝了 cookie），其余照常直通。
+        const sniffer = sniffing.get(id);
+        if (sniffer) {
+          if (data.length > 4) sniffer.push(data.subarray(4));
+          return;
+        }
         const sock = streams.get(id);
         if (sock && !sock.destroyed && data.length > 4) sock.write(data.subarray(4));
         return;

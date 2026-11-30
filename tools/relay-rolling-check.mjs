@@ -27,24 +27,30 @@ function check(label, actual, expected) {
 }
 
 const b64url = (value) => Buffer.from(value).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
-function fakeDshCookie(expiresAt) {
+function fakeDshCookie(expiresAt, name = "dsh-auth-rolling") {
   const body = b64url(JSON.stringify({ version: 1, authority: "127.0.0.1:43120", issuedAt: expiresAt - IDLE_DAYS * DAY, expiresAt }));
-  return `dsh-auth-rolling=v1.${body}.sig`;
+  return `${name}=v1.${body}.sig`;
 }
 const sign = (id) => createHmac("sha256", KEY).update(id).digest("base64url");
 const deviceCookie = (id) => `dshdev=${id}.${sign(id)}`;
 
-// ---- registry：一台活跃、一台闲置过期 ----
+// ---- registry：一台活跃、一台闲置过期、三台给 401 场景用 ----
 rmSync(STATE_DIR, { recursive: true, force: true });
 mkdirSync(STATE_DIR, { recursive: true });
 const now = Date.now();
 const active = "11111111-1111-4111-8111-111111111111";
 const idle = "22222222-2222-4222-8222-222222222222";
+const stale = "33333333-3333-4333-8333-333333333333";
+const staleXhr = "44444444-4444-4444-8444-444444444444";
+const dead = "55555555-5555-4555-8555-555555555555";
 writeFileSync(join(STATE_DIR, "devices.json"), JSON.stringify({
   version: 1,
   devices: [
     { id: active, name: "active", ua: "ua", status: "allow", createdAt: now, lastSeen: now, lastIp: "203.0.113.7" },
     { id: idle, name: "idle", ua: "ua", status: "allow", createdAt: now - 10 * DAY, lastSeen: now - (IDLE_DAYS + 1) * DAY, lastIp: "203.0.113.8" },
+    { id: stale, name: "stale", ua: "ua", status: "allow", createdAt: now, lastSeen: now, lastIp: "203.0.113.9" },
+    { id: staleXhr, name: "stale-xhr", ua: "ua", status: "allow", createdAt: now, lastSeen: now, lastIp: "203.0.113.9" },
+    { id: dead, name: "dead", ua: "ua", status: "allow", createdAt: now, lastSeen: now, lastIp: "203.0.113.9" },
   ],
 }, null, 2));
 
@@ -73,10 +79,11 @@ async function waitForRelay() {
   throw new Error("relay did not start");
 }
 
-function request({ cookie, accept = "text/html,application/xhtml+xml", upgrade, path = "/" }) {
+function request({ cookie, accept = "text/html,application/xhtml+xml", upgrade, path = "/", fetchMode }) {
   return new Promise((resolve) => {
     const headers = { host: "127.0.0.1:43120", accept };
     if (cookie) headers.cookie = cookie;
+    if (fetchMode) headers["sec-fetch-mode"] = fetchMode;
     if (upgrade) {
       headers.connection = "Upgrade";
       headers.upgrade = upgrade;
@@ -84,12 +91,17 @@ function request({ cookie, accept = "text/html,application/xhtml+xml", upgrade, 
     const req = http.request({ host: "127.0.0.1", port: DATA_PORT, path, method: "GET", headers }, (res) => {
       let body = "";
       res.on("data", (chunk) => { body += chunk; });
-      res.on("end", () => resolve({
-        status: res.statusCode,
-        location: res.headers.location,
-        setCookie: res.headers["set-cookie"] ?? [],
-        body: body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120),
-      }));
+      res.on("end", () => {
+        const text = body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+        resolve({
+          status: res.statusCode,
+          location: res.headers.location,
+          setCookie: res.headers["set-cookie"] ?? [],
+          body: text.slice(0, 120),
+          bodyFull: text,
+          href: (body.match(/href="([^"]+)"/u) ?? [])[1],
+        });
+      });
     });
     req.on("error", (err) => resolve({ status: "error", error: err.message }));
     req.setTimeout(4000, () => { req.destroy(); resolve({ status: "timeout" }); });
@@ -101,9 +113,11 @@ let tunnel;
 try {
   await waitForRelay();
 
-  // ---- 假 tunnel：hello 带 idleDays，open 时回一个极小的 200，cookie.mint 现铸 ----
+  // ---- 假 tunnel：hello 带 idleDays；open 时按 cookie 决定 200 / 401（模拟 DSH
+  // 拒绝一枚还没到期的旧 cookie）；cookie.mint 默认现铸，mintMode="fail" 时回错误 ----
   const { WebSocket } = await import("ws");
   const mints = [];
+  let mintMode = "ok";
   tunnel = new WebSocket(`ws://127.0.0.1:${CONTROL_PORT}/tunnel`);
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("tunnel hello timeout")), 8000);
@@ -111,14 +125,29 @@ try {
     tunnel.on("message", (data, isBinary) => {
       if (isBinary) {
         const id = data.readUInt32BE(0);
-        const head = Buffer.from("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
-        tunnel.send(Buffer.concat([(() => { const b = Buffer.allocUnsafe(4); b.writeUInt32BE(id, 0); return b; })(), head]), { binary: true });
+        const request = data.subarray(4).toString("latin1");
+        const send = (payload) => {
+          const head = Buffer.allocUnsafe(4);
+          head.writeUInt32BE(id, 0);
+          tunnel.send(Buffer.concat([head, Buffer.from(payload, "latin1")]), { binary: true });
+        };
+        if (request.includes("dsh-auth-stale=")) {
+          // DSH 对无法验证的 cookie 的真实回答（原文照抄）。
+          const body = "dsh web authentication required; reopen the URL printed by dsh web.\n";
+          send(`HTTP/1.1 401 Unauthorized\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
+          return;
+        }
+        send("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
         return;
       }
       const msg = JSON.parse(data.toString());
       if (msg.t === "hello.ok") { clearTimeout(timer); resolve(); return; }
       if (msg.t === "cookie.mint") {
         mints.push(msg.reqId);
+        if (mintMode === "fail") {
+          tunnel.send(JSON.stringify({ t: "cookie", reqId: msg.reqId, error: "no secret" }));
+          return;
+        }
         const expiresAt = Date.now() + IDLE_DAYS * DAY;
         tunnel.send(JSON.stringify({ t: "cookie", reqId: msg.reqId, dshCookie: `${fakeDshCookie(expiresAt)}; Max-Age=${IDLE_DAYS * 24 * 3600}; Path=/; Expires=${new Date(expiresAt).toUTCString()}; HttpOnly; SameSite=Strict`, expiresAt }));
       }
@@ -127,6 +156,8 @@ try {
 
   const fresh = fakeDshCookie(now + IDLE_DAYS * DAY);
   const expiring = fakeDshCookie(now + 3600_000); // 只剩 1 小时，落在续期窗口里
+  // 还没到期（3 天），但 DSH 已经不认它——只有响应窥视能发现。
+  const staleCookie = fakeDshCookie(now + IDLE_DAYS * DAY, "dsh-auth-stale");
 
   // 1) 正常放行
   check("活跃设备 + 新鲜 cookie → 放行", await request({ cookie: `${deviceCookie(active)}; ${fresh}` }), (r) => r.status === 200);
@@ -147,13 +178,38 @@ try {
   const expired = await request({ cookie: `${deviceCookie(idle)}; ${fresh}` });
   check("闲置超窗 → 403 闲置过期", expired, (r) => r.status === 403 && r.body.includes("闲置"));
 
-  // 5) XHR（Accept 不是 html）不续期、直接放行
+  // 5) 未到期但已失效的 cookie：上游 401 → relay 现铸一枚并 302（用户无感）
+  const mintedBefore = mints.length;
+  const rolled = await request({ cookie: `${deviceCookie(stale)}; ${staleCookie}` });
+  check("导航遇到 DSH 401 → 302 续期", rolled, (r) => r.status === 302 && r.location === "/dsh/");
+  check("401 续期同时下发两枚 cookie", rolled.setCookie.length, 2);
+  check("401 续期向 tunnel 要了 cookie", mints.length, mintedBefore + 1);
+  const rolledDsh = (rolled.setCookie[1] ?? "").split(";")[0];
+  const rolledDev = (rolled.setCookie[0] ?? "").split(";")[0];
+  check("带 401 续期后的 cookie → 放行", await request({ cookie: `${rolledDev}; ${rolledDsh}` }), (r) => r.status === 200);
+
+  // 6) XHR 的 401 原样透传（换成 HTML 会让前端解析失败）
+  const xhr401 = await request({ cookie: `${deviceCookie(staleXhr)}; ${staleCookie}`, accept: "application/json", path: "/api/x" });
+  check("XHR 401 原样透传", xhr401, (r) => r.status === 401 && r.bodyFull.includes("dsh web authentication"));
+
+  // 7) 铸不出 cookie → 换成“配对已过期”页，而不是 DSH 的英文提示（放最后：会进入铸造冷却）
+  mintMode = "fail";
+  const repair = await request({ cookie: `${deviceCookie(dead)}; ${staleCookie}` });
+  check("续不上 → 403 配对已过期页", repair, (r) => r.status === 403 && r.bodyFull.includes("配对已过期"));
+  check("提示页不再出现 DSH 的英文", repair, (r) => !r.bodyFull.includes("dsh web authentication"));
+  check("提示页提供重新配对入口", repair, (r) => r.href === "/dsh/pair?renew=1");
+
+  // 8) 不发 text/html Accept 的内置浏览器：靠 Sec-Fetch-Mode: navigate 兜底
+  const viaFetchMode = await request({ cookie: `${deviceCookie(dead)}; ${staleCookie}`, accept: "*/*", fetchMode: "navigate" });
+  check("Sec-Fetch-Mode: navigate 也认作导航", viaFetchMode, (r) => r.status === 403 && r.bodyFull.includes("配对已过期"));
+
+  // 9) XHR（Accept 不是 html）不续期、直接放行
   check("XHR 不被打断", await request({ cookie: `${deviceCookie(active)}; ${expiring}`, accept: "application/json" }), (r) => r.status === 200);
 
-  // 6) WebSocket 升级不被打断
+  // 10) WebSocket 升级不被打断
   check("WebSocket 升级不被打断", await request({ cookie: `${deviceCookie(active)}; ${expiring}`, upgrade: "websocket" }), (r) => r.status === 200);
 
-  // 7) 未配对
+  // 11) 未配对
   check("未知设备 → 403", await request({ cookie: "dshdev=deadbeef.bad" }), (r) => r.status === 403 && r.body.includes("未知设备"));
 } catch (err) {
   console.error("ROLLING CHECK FAIL:", err?.message ?? err);
