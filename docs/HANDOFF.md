@@ -185,6 +185,7 @@ profile 里记录为 `"dsh2phone": "link:<REPO_DIR>/dsh2phone-dsh-plugin"`，行
 6. **client UI 不 require `dsh-client-ui-primitives`**（按插件开发规范）：自绘控件，只用 `--dsw-alias-*` 主题 token；弹窗用 `shell.overlay` 槽位而非 portal 到 body。
 7. 改 `host.js` 代码需要重启 Desktop（ESM 模块按 URL 缓存）；临时免重启验证技巧：把行名指向一个新文件名（如 `host-v2.js`）再 reinstall，新 URL = 新模块。
 8. **账号菜单没有菜单项槽位**："设置 / 意见反馈 / 退出登录"这个弹窗由 `@deepseek-ai/dsh-client-ui-settings-account` 的 `AccountMenu` 内部渲染（`settings.launcher` 是 single 槽位，注册谁就整体顶掉谁），没有可追加菜单项的 Slot。所以"配对手机"这一行是 **DOM 嫁接**：`installAccountMenuEntry` 观察 `document.body` 的 childList，等 portal 到 body 的 `[role="menu"]` 出现后，克隆一行原生菜单行（继承它自己的 class，尺寸/hover/focus 与原生一致），把图标换成电话、文案换成"配对手机"，插在登录/退出登录那行之前；点击时先 `dispatchEvent(Escape)` 让弹窗自己关掉，再开我们的 dialog（弹窗 portal 的 z-index 1100 会盖住 dialog 的 1000）。识别条件很窄：该菜单必须同时有"设置/Settings"行和"登录/退出登录/Sign in/Sign out"（或"意见反馈/Feedback"）行，且行文案用 `includes` 匹配（设置行文本带快捷键 "设置Ctrl+Alt+,"）。**升级 DSH 后若入口消失**，先用 `tools/plugin-gui-entry-check.mjs` 看 `menuRows`，再核对上面这两条 DOM 契约。
+9. **Remote 方法的参数签名由网关按源码校验**：`@deepseek-ai/dsh-api-gateway` 的 `srcDescriptor()` 用 `Function.prototype.toString` 截取方法参数表（首个 `(` 到 `)`），按逗号切开，每项必须匹配 `/^[$A-Z_a-z][$\w]*$/u` 且不重复；`healthCheck(refresh = false)`、`configSave(patch = {})` 这类默认值会让**整个方法**报 `gateway/signature-invalid`（方法体一行都进不去，客户端只能看到"宿主插件未就绪"）。缺省值一律在方法体里补（`patch ?? {}`）。`tools/plugin-host-identity-check.mjs` 现在会静态拦截这条；`tools/plugin-health-rpc.mjs` 直接 POST `/api/dsh2phone/healthCheck`，把"插件真坏了"和"界面缓存了旧报告"分开。
 
 ### 验证脚本（tools/）
 
@@ -196,6 +197,8 @@ profile 里记录为 `"dsh2phone": "link:<REPO_DIR>/dsh2phone-dsh-plugin"`，行
 | `plugin-gui-check.mjs` | GUI 冒烟：账号菜单里有入口行、弹窗、二维码 PNG、设备页、关闭 |
 | `plugin-gui-entry-check.mjs` | 入口位置（账号菜单内、侧栏底部无按钮）、键盘可达、dialog a11y、Esc 与点外关闭、重开菜单仍注入 |
 | `gui-entry.mjs` | 上面两个脚本共用的入口操作（`accountTrigger` / `pairMenuItem` / `openPairDialog`） |
+| `plugin-host-identity-check.mjs` | Remote 标记 + 网关签名规则（默认值/解构/rest 直接 FAIL） |
+| `plugin-health-rpc.mjs` | 不经浏览器直接调 `dsh2phone/healthCheck`，打印网关报错或健康报告（`--refresh` 强制全量） |
 | `gate-repro.mjs` | 门禁逻辑离线复现（生产密钥 + 注册表副本 + 假隧道） |
 
 ### 附带修复：relay 门禁的重大 bug（本次已修并部署）

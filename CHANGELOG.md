@@ -13,6 +13,14 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.6.11] - 2026-11-30
+
+### 变更
+
+- fix: Remote 方法去掉默认值参数（`healthCheck` / `configSave`），修复新版 DSH 网关上 `gateway/signature-invalid` 导致健康检查与保存全挂
+- feat(ui): 健康检查失败时把网关原始原因显示在横幅里，不再只有一句"宿主插件未就绪"
+- test: `plugin-host-identity-check.mjs` 增加网关签名规则校验；新增 `plugin-health-rpc.mjs` 直接调网关看健康报告
+
 ## [1.6.10] - 2026-11-25
 
 ### 变更

@@ -1005,7 +1005,9 @@ window.__ModuleLoader__.load({
       // gets an explicit row instead of a spinner that never resolves.
       void api.healthCheck()
         .then((report) => health.set(report))
-        .catch(() => {
+        .catch((err) => {
+          // 带上原始原因：网关的 signature-invalid / 传输层失败只能在这里看到，
+          // 否则界面永远只有一句“未就绪”，排查得去翻日志。
           health.set({
             at: Date.now(),
             level: 'warn',
@@ -1014,7 +1016,7 @@ window.__ModuleLoader__.load({
               id: 'plugin',
               title: '健康检查',
               status: 'warn',
-              detail: '宿主插件未就绪（可能不兼容当前 DSH 版本，或刚改完还没重启 DSH）',
+              detail: `宿主插件未就绪（可能不兼容当前 DSH 版本，或刚改完还没重启 DSH）：${messageOf(err)}`,
             }],
           });
         });

@@ -54,6 +54,7 @@ python tools/redact_screenshots.py
 - `cordis.patch.yml` **入库**，行名必须写成相对的 `./host.js`（loader 按 patch 文件位置解析成 `file:///…`）；**不要**改回绝对路径，也不要重新引入生成脚本。`config` 保持空，配置全部走 `.env`（插件「设置」标签会写回它）。
 - 新增/修改 Remote 方法时，除了写实现，还要加进文件末尾的 `markRemote` 列表，并同步 `client.js` 的 `createApi`、`tools/plugin-smoke.mjs` 的 `expected` 数组。
 - `host.js` 里的服务方法**不能**用 `#private` 字段/方法（cordis 用 Proxy 作 `this`，V8 品牌检查会失败）；Remote 方法用 `markRemote()` 打标。
+- Remote 方法参数**只能是裸标识符**（不能有默认值、解构、rest）：网关按 `Function.prototype.toString` 解析参数表，`healthCheck(refresh = false)` 会让整个方法报 `gateway/signature-invalid`。缺省值在方法体里补；`tools/plugin-host-identity-check.mjs` 会静态拦截。
 - `host.js` 改动需**重启 Desktop** 或换文件名重装；`client.js` 改动刷新页面即生效（bundle revision 按 mtime/size 计算）。
 - 账号菜单没有菜单项槽位，那行入口是 DOM 嫁接（见 HANDOFF 坑 8）；升级 DSH 后入口消失先跑 `plugin-gui-entry-check.mjs` 看 `menuRows`。
 
@@ -106,7 +107,7 @@ node tools/version-check.mjs                        # 自检：版本已升 / �
 |---|---|
 | `relay/src/relay.mjs`（门禁/配对） | `node tools/gate-repro.mjs` → `node tools/relay-dedupe-check.mjs` → `node tools/relay-pages-theme-check.mjs`；改了协议还要 `node tools/plugin-smoke.mjs` |
 | `tunnel/*` | `node tools/plugin-smoke.mjs`（本地 relay + 假隧道全流程） |
-| `host.js` | `node tools/plugin-host-identity-check.mjs` + `plugin-config-check.mjs` + `plugin-smoke.mjs`；再重启 Desktop 用 `plugin-gui-check.mjs` |
+| `host.js` | `node tools/plugin-host-identity-check.mjs`（含网关签名规则）+ `plugin-config-check.mjs` + `plugin-smoke.mjs`；重启 Desktop 后用 `plugin-health-rpc.mjs` 确认网关能调通，再用 `plugin-gui-check.mjs` 看界面 |
 | `client.js` / 样式 | `plugin-gui-check.mjs`、`plugin-gui-entry-check.mjs`、`plugin-theme-check.mjs`（对比度） |
 | `.env` / `shared/env.mjs` | `npm run check-env` + `node tools/plugin-config-check.mjs` |
 | 文档截图 | `python tools/redact_screenshots.py` |

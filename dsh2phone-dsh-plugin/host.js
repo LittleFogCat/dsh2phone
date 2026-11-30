@@ -397,14 +397,15 @@ class Dsh2PhoneService extends ServiceBase {
    * Format errors block the write; missing fields do not (the user may fill the
    * relay first and the pairing URL later).
    */
-  async configSave(patch = {}) {
+  async configSave(patch) {
+    const form = patch ?? {};
     const candidate = { ...this.cfg };
-    if (typeof patch.relayUrl === "string") candidate.relayUrl = patch.relayUrl.trim();
-    if (typeof patch.publicKeyUrl === "string") candidate.publicKeyUrl = patch.publicKeyUrl.trim();
-    if (typeof patch.authority === "string") candidate.authority = patch.authority.trim();
-    if (typeof patch.tunnelKey === "string" && patch.tunnelKey.trim() !== "") candidate.tunnelKey = patch.tunnelKey.trim();
-    if (patch.ttlDays !== undefined && patch.ttlDays !== "") candidate.ttlDays = Number(patch.ttlDays);
-    if (patch.allowInvalidCert !== undefined) candidate.allowInvalidCert = Boolean(patch.allowInvalidCert);
+    if (typeof form.relayUrl === "string") candidate.relayUrl = form.relayUrl.trim();
+    if (typeof form.publicKeyUrl === "string") candidate.publicKeyUrl = form.publicKeyUrl.trim();
+    if (typeof form.authority === "string") candidate.authority = form.authority.trim();
+    if (typeof form.tunnelKey === "string" && form.tunnelKey.trim() !== "") candidate.tunnelKey = form.tunnelKey.trim();
+    if (form.ttlDays !== undefined && form.ttlDays !== "") candidate.ttlDays = Number(form.ttlDays);
+    if (form.allowInvalidCert !== undefined) candidate.allowInvalidCert = Boolean(form.allowInvalidCert);
 
     const issues = configIssues(candidate);
     const hard = issues.filter((item) => item.code !== "missing" && item.code !== "placeholder");
@@ -414,12 +415,12 @@ class Dsh2PhoneService extends ServiceBase {
 
     /** @type {Record<string, string>} */
     const updates = {};
-    if (patch.relayUrl !== undefined) updates.RELAY_URL = candidate.relayUrl;
-    if (patch.publicKeyUrl !== undefined) updates.PUBLIC_PAIR_URL = candidate.publicKeyUrl;
-    if (typeof patch.tunnelKey === "string" && patch.tunnelKey.trim() !== "") updates.DSH_TUNNEL_KEY = candidate.tunnelKey;
-    if (patch.authority !== undefined) updates.DSH_AUTHORITY = candidate.authority;
-    if (patch.ttlDays !== undefined) updates.DSH2PHONE_TTL_DAYS = String(candidate.ttlDays);
-    if (patch.allowInvalidCert !== undefined) updates.DSH2PHONE_ALLOW_INVALID_CERT = candidate.allowInvalidCert ? "1" : "0";
+    if (form.relayUrl !== undefined) updates.RELAY_URL = candidate.relayUrl;
+    if (form.publicKeyUrl !== undefined) updates.PUBLIC_PAIR_URL = candidate.publicKeyUrl;
+    if (typeof form.tunnelKey === "string" && form.tunnelKey.trim() !== "") updates.DSH_TUNNEL_KEY = candidate.tunnelKey;
+    if (form.authority !== undefined) updates.DSH_AUTHORITY = candidate.authority;
+    if (form.ttlDays !== undefined) updates.DSH2PHONE_TTL_DAYS = String(candidate.ttlDays);
+    if (form.allowInvalidCert !== undefined) updates.DSH2PHONE_ALLOW_INVALID_CERT = candidate.allowInvalidCert ? "1" : "0";
 
     if (Object.keys(updates).length === 0) {
       return { saved: true, changed: 0, file: ENV_FILE, shadowed: [], snapshot: this.configSnapshot(), issues };
@@ -606,7 +607,7 @@ class Dsh2PhoneService extends ServiceBase {
   }
 
   /** 缓存的健康报告；refresh 时重跑。并发调用共用一次检查。 */
-  async healthCheck(refresh = false) {
+  async healthCheck(refresh) {
     const cached = this.health;
     if (refresh !== true && cached !== null && Date.now() - cached.at < HEALTH_TTL_MS) return cached;
     if (this.healthRun !== null) return this.healthRun;
@@ -759,6 +760,11 @@ class Dsh2PhoneService extends ServiceBase {
 
 // The @Remote decorator needs a stage-3 method context; apply the same markers
 // programmatically (see @deepseek-ai/dsh-typert-protocol lib/index.js mark()).
+//
+// 参数签名是网关契约：typert 网关从方法源码里截取参数表（首个 "(" 到 ")"），
+// 每一项必须匹配 /^[$A-Z_a-z][$\w]*$/u —— 默认值、解构、rest 都会让整个方法
+// 报 gateway/signature-invalid（连调用都进不来）。所以 Remote 方法只能写裸
+// 标识符参数，缺省值在方法体里补。tools/plugin-host-identity-check.mjs 守着这条。
 function markRemote(Ctor, method) {
   let initializer;
   Remote(method)(Ctor.prototype[method], {
@@ -845,4 +851,4 @@ export function apply(ctx, config) {
 }
 
 // Exported for tests/smoke checks only.
-export { Dsh2PhoneService, PairSession };
+export { Dsh2PhoneService, Dsh2PhoneDiagnostics, PairSession };
