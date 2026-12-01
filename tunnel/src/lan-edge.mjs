@@ -144,6 +144,24 @@ function sendDeny(res, title, reason) {
   res.end(body);
 }
 
+/**
+ * DSH 对失效的浏览器 cookie 只回一行英文 401（"dsh web authentication required…"）。
+ * 直连边缘没有铸造能力，但可以像公网 relay 一样把它换成中文提示——手机上那行字
+ * 等于死路，连“要重新配对”都看不出来。
+ */
+function sendRepairPage(res) {
+  sendDeny(res, "配对已过期",
+    "这台设备在电脑端的登录授权已经失效，需要重新配对一次。请在这台电脑上打开 DSH，点左下角账号菜单里的“配对手机”，再用手机扫描弹出的二维码。电脑端刚重启过的话，直接刷新本页也可以自动恢复。");
+}
+
+/** 与 relay 的判定一致：顶层导航才换页，XHR / WS 的 401 原样透传。 */
+function isNavigation(req) {
+  if (req.method !== "GET") return false;
+  const accept = String(req.headers.accept ?? "");
+  const fetchMode = String(req.headers["sec-fetch-mode"] ?? "");
+  return /\btext\/html\b/iu.test(accept) || /\bnavigate\b/iu.test(fetchMode);
+}
+
 function sendBadGateway(res) {
   const body = denyPage("电脑端暂时不可达", "局域网直连已到达本机，但 DSH 没有应答。请确认 DSH Desktop 正在运行。");
   res.writeHead(502, {
@@ -170,11 +188,20 @@ export async function startLanEdge({ port, upstreamHost, upstreamPort, authority
     // 与 nginx 的行为一致：Host 固定为 DSH authority，剥离 Origin。
     headers.host = authority;
     delete headers.origin;
+    let settled = false;
     let upstream;
     try {
       upstream = http.request(
         { host: upstreamHost, port: upstreamPort, method: req.method, path: req.url, headers },
         (upstreamRes) => {
+          // 上游拒绝 cookie：导航换成中文页（直连边缘铸不了新 cookie），其余照旧透传。
+          if (upstreamRes.statusCode === 401 && isNavigation(req)) {
+            settled = true;
+            upstreamRes.destroy();
+            upstream.destroy();
+            sendRepairPage(res);
+            return;
+          }
           res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
           upstreamRes.pipe(res);
         },
@@ -185,6 +212,7 @@ export async function startLanEdge({ port, upstreamHost, upstreamPort, authority
       return;
     }
     upstream.on("error", (err) => {
+      if (settled) return; // 401 换页时主动断的上游，不是错误
       log(`upstream error: ${err.message}`);
       if (!res.headersSent) sendBadGateway(res);
       else res.destroy();

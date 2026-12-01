@@ -67,6 +67,13 @@ function escapeHtml(value) {
 // ---------- fake DSH: echo Host / Origin / Cookie so we can verify rewrites ----------
 function startFakeDsh() {
   const server = http.createServer((req, res) => {
+    // 模拟 DSH 对失效 cookie 的回答：一行英文纯文本 401。
+    if (req.url === "/auth-required") {
+      const body = "dsh web authentication required; reopen the URL printed by dsh web.\n";
+      res.writeHead(401, { "content-type": "text/plain; charset=utf-8" });
+      res.end(body);
+      return;
+    }
     let body = "";
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
@@ -275,6 +282,21 @@ async function main() {
   assert(page.body.includes('<p id="origin">absent</p>'), "Origin header stripped before DSH");
   assert(page.body.includes(`dshdev=${DEVICE_COOKIE}`) && page.body.includes("dsh-auth-fake=v1.fake"), "both cookies forwarded to DSH");
   assert(page.body.includes('<p id="url">/dsh/</p>'), "request path passed through unchanged");
+
+  // 3b. 失效 cookie：导航把 DSH 的英文 401 换成中文提示页，XHR 的 401 原样透传
+  const staleNav = await tlsRequest({
+    port: LAN_PORT, path: "/auth-required",
+    headers: { cookie: `dshdev=${DEVICE_COOKIE}; dsh-auth-stale=v1.fake`, accept: "text/html" },
+  });
+  assert(staleNav.statusLine.includes("403"), "LAN navigation with a rejected cookie gets 403");
+  assert(staleNav.body.includes("配对已过期"), "LAN edge replaces DSH's 401 page with the re-pair hint");
+  assert(!staleNav.body.includes("dsh web authentication required"), "DSH's English 401 text is not shown");
+  const staleXhr = await tlsRequest({
+    port: LAN_PORT, path: "/auth-required",
+    headers: { cookie: `dshdev=${DEVICE_COOKIE}`, accept: "application/json" },
+  });
+  assert(staleXhr.statusLine.includes("401"), "XHR 401 stays a 401 (no HTML page)");
+  assert(staleXhr.body.includes("dsh web authentication required"), "XHR 401 body untouched");
 
   // 4. WS upgrade 穿透（DSH GUI 的 WebSocket 走这条链路）
   const upgraded = await upgradeRequest({ port: LAN_PORT, path: "/ws", headers: { cookie: `dshdev=${DEVICE_COOKIE}` } });
