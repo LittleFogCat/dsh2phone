@@ -13,6 +13,14 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.7.2] - 2026-12-01
+
+### 变更
+
+- fix(relay)：旧隧道（hello 不带 idleDays）不再为 cookie.mint 白等 3 秒——检测到铸不出 cookie 就直接给「配对已过期」页
+- fix(relay): `cookie.mint` 与 `idleDays` 是同一版加的，hello 不带 `idleDays` 即视为“铸不出 cookie”：续期与 401 现铸都跳过，手机不再为注定失败的铸造等 3 秒超时
+- test: `relay-rolling-check.mjs` 增加到 22 项（旧隧道直接出页 / 不发起 mint / <1s）
+
 ## [1.7.1] - 2026-12-01
 
 ### 变更

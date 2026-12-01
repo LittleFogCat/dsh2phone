@@ -158,6 +158,7 @@ function renewalWindowMs() {
 }
 
 function needsDshCookieRenewal(cookieHeader, now = Date.now()) {
+  if (!tunnelMints) return false;
   if (now < mintCooldownUntil) return false;
   const expiry = dshCookieExpiry(cookieHeader);
   return expiry === undefined || expiry - now <= renewalWindowMs();
@@ -272,6 +273,9 @@ let pendingPair = null; // { code, expiresAt, ws, timer }
 let tunnelLan = null;
 // 滚动有效期：tunnel 通告的闲置窗口（天），以及在途的 cookie.mint 请求。
 let tunnelIdleDays = DEFAULT_IDLE_DAYS;
+// 旧 tunnel 的 hello 不带 idleDays——cookie.mint 和它是同一版加的，所以“没通告
+// idleDays”就等于“铸不出 cookie”。别为它每次导航都白等 3 秒铸造超时。
+let tunnelMints = false;
 /** @type {Map<string, { resolve: (msg: any) => void, reject: (err: Error) => void, timer: NodeJS.Timeout }>} */
 const pendingMints = new Map();
 let mintSeq = 1;
@@ -309,6 +313,7 @@ function killTunnel(reason) {
   const dead = tunnel;
   tunnel = null;
   tunnelLan = null;
+  tunnelMints = false;
   rejectPendingMints("tunnel dropped");
   for (const [id, sock] of streams) {
     sock.destroy();
@@ -636,7 +641,7 @@ async function onDshAuthRejected({ id, socket, device, target, cookieHeader }) {
   if (streams.delete(id)) sendText({ t: "close", id });
   if (socket.destroyed) return;
   // 刚铸造失败过（多半是旧隧道不认 cookie.mint）：别再白等一次超时。
-  if (Date.now() >= mintCooldownUntil) {
+  if (tunnelMints && Date.now() >= mintCooldownUntil) {
     try {
       if (await renewCookies(socket, device, target, cookieHeader)) {
         console.log(`[relay] dsh rejected cookie, rolled for ${label}`);
@@ -809,6 +814,7 @@ controlServer.on("upgrade", (req, socket, head) => {
           tunnelIdleDays = Number.isFinite(idleDays) && idleDays >= 1
             ? Math.min(MAX_IDLE_DAYS, Math.floor(idleDays))
             : DEFAULT_IDLE_DAYS;
+          tunnelMints = msg.idleDays !== undefined;
           mintCooldownUntil = 0;
           ws.send(JSON.stringify({ t: "hello.ok", mode: "tunnel" }));
           tunnelPing = setInterval(() => {
