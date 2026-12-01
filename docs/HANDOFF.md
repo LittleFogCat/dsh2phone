@@ -612,11 +612,12 @@ cookie 到期后直接透传 401）。DSH 只在 `authorizeIndex` / API 分发�
 2. 非导航请求（XHR / WebSocket 升级）不参与，401 原样透传，避免把 HTML 塞给前端解析。
 3. `/dsh-pair?renew=1`：设备仍在白名单、只是 DSH cookie 失效时，不再显示「配对成功」，而是配对说明页。
 
-**验证**：`node tools/relay-rolling-check.mjs` 22/22（新增 12 项：401→302 续期 + 两枚 cookie、续期后放行、
+**验证**：`node tools/relay-rolling-check.mjs` 24/24（新增 14 项：401→302 续期 + 两枚 cookie、续期后放行、
 XHR 401 原样透传、铸不出来 → 403「配对已过期」/ 不含英文原文 / 有重新配对入口、`Sec-Fetch-Mode: navigate`
-也认作导航、旧隧道（hello 不带 `idleDays`）直接给页面且不发起 `cookie.mint`、不等铸造超时 <1s）；
-`gate-repro`、`relay-dedupe-check`、`plugin-smoke` 照常通过（沙箱里后两者按 AGENTS 的
-stdio "ignore" / `SMOKE_EXTERNAL_RELAY=1` 跑）。`relay-pages-theme-check` 需要 Edge 管道，沙箱里起不来，未重跑。
+也认作导航、旧隧道（hello 不带 `idleDays`）直接给页面且不发起 `cookie.mint`、不等铸造超时 <1s、
+`/pair?renew=1` 出配对说明页 / 不带 renew 仍是入口页）；`gate-repro`、`relay-dedupe-check`、
+`plugin-smoke` 照常通过（沙箱里后两者按 AGENTS 的 stdio "ignore" / `SMOKE_EXTERNAL_RELAY=1` 跑）。
+`relay-pages-theme-check` 需要 Edge 管道，沙箱里起不来，未重跑。
 
 **旧 tunnel 快路径**：`cookie.mint` 与 `idleDays` 是同一版加的，所以 hello 不带 `idleDays` 即视为“铸不出 cookie”：
 `needsDshCookieRenewal` 直接返回 false、401 分支也不尝试铸造，手机不必为一次注定失败的铸造白等 3 秒。

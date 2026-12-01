@@ -240,6 +240,10 @@ try {
 
   // 12) 未配对
   check("未知设备 → 403", await request({ cookie: "dshdev=deadbeef.bad" }), (r) => r.status === 403 && r.body.includes("未知设备"));
+
+  // 13) /pair?renew=1：设备还在白名单、只是 cookie 失效 → 配对说明页（不是“配对成功”）
+  check("?renew=1 显示配对说明页", await request({ cookie: deviceCookie(active), path: "/pair?renew=1" }), (r) => r.status === 200 && r.bodyFull.includes("需要先配对"));
+  check("不带 renew 仍是入口页", await request({ cookie: deviceCookie(active), path: "/pair" }), (r) => r.status === 200 && r.bodyFull.includes("配对成功"));
 } catch (err) {
   console.error("ROLLING CHECK FAIL:", err?.message ?? err);
   results.push({ label: "harness", ok: false, actual: err?.message ?? String(err) });
