@@ -204,6 +204,8 @@ profile 里记录为 `"dsh2phone": "link:<REPO_DIR>/dsh2phone-dsh-plugin"`，行
 | `plugin-health-rpc.mjs` | 不经浏览器直接调 `dsh2phone/healthCheck`，打印网关报错或健康报告（`--refresh` 强制全量） |
 | `gate-repro.mjs` | 门禁逻辑离线复现（生产密钥 + 注册表副本 + 假隧道） |
 | `relay-rolling-check.mjs` | 滚动有效期：闲置过期 403 / 导航到期 302 续期（两枚 cookie）/ 续期后放行 / XHR 与 WS 升级不被打断 |
+| `lan-direct-check.mjs` | 局域网直连全链路：/dsh-lan 门禁、hello 探活与指纹、Host/Origin 重写、WS 穿透、deny/allow 实时性、**relay 重启后隧道重新通告** |
+| `link-speed-check.mjs` | 公网链路测速：直连服务器 vs 经隧道，判断瓶颈是服务器出口带宽还是 relay/tunnel 本身（约 5–8 MB 流量） |
 
 ### 附带修复：relay 门禁的重大 bug（本次已修并部署）
 
@@ -629,3 +631,30 @@ XHR 401 原样透传、铸不出来 → 403「配对已过期」/ 不含英文�
 
 **部署注意**：自动续期依赖 tunnel 支持 `cookie.mint` 并通告 `idleDays`。只更新 relay、不重启 tunnel 时，
 手机仍会看到「配对已过期」页（重新扫码即可恢复），但“打开就自动续期”要等 tunnel 重启后才生效。
+
+### 2026-12-04 tunnel：局域网直连地址在重连后丢失（已修）
+
+**现象**：手机明明在家里的 Wi-Fi（`/dsh/dsh-lan` 请求来自家庭宽带 IP，能连通），却仍然走公网隧道；
+点开聊天里的图片（DSH 右侧栏文档预览会读完整原图，2–4 MB）要等 8–10 秒。生产实测：`/dsh/dsh-lan`
+连续 48 小时都返回 `{"lan":null}`，relay 容器日志 2 天内一条 `lan edge:` 都没有。
+
+**根因**（`tunnel/src/tunnel.mjs`）：`announcedLan` 记录“上次通告的 JSON”，内容不变就不重发；而 relay 在
+隧道断开时会 `tunnelLan = null`。隧道重连后 `announcedLan` 没有复位，`hello.ok` 里的 `sendLanAnnounce()`
+被“内容没变”直接跳过。另外 60 秒补发定时器在 `ws close` 里被 `clearInterval` 后不再重建，重连后连
+“IP 变了再通告”这条兜底也没了。结果：隧道只要重连过一次（部署、断网、心跳兜底都会触发），relay 就
+永远不知道局域网地址，App 只能退回公网（或靠缓存里的旧直连地址碰运气）。
+
+**修复**：`hello.ok` 里先 `announcedLan = null` 再通告；通告定时器改成随连接创建（`startLanWatch()`），
+`close` / SIGINT 时清理。
+
+**验证**：`node tools/lan-direct-check.mjs` 新增 3 项——kill relay 再起（迫使隧道重连）后 `/dsh/dsh-lan`
+必须重新给出端口与同一枚证书指纹；把 `announcedLan = null` 注释掉做负向验证，这 3 项按预期失败。
+`node tools/plugin-smoke.mjs` 照常通过。
+
+**顺带测出**：`node tools/link-speed-check.mjs`：服务器出口只有 ≈4 Mbps（直连 2.29 MB APK = 3.4–4.0 Mbps，
+经隧道 1.04 MB = 3.2–3.6 Mbps，本机到国内 CDN 62–74 Mbps，上传到服务器 29 Mbps）。隧道开销可忽略，
+瓶颈是阿里云出口带宽——4 MB 图片预览 ≈ 8 秒，和用户体感一致。修好局域网通告后在家可绕开该瓶颈；
+在外只能压小图片或升级带宽。
+
+**部署注意**：改的是 tunnel，必须重启本机隧道进程才生效（`cd tunnel && node src/tunnel.mjs`，或重启
+自启脚本）；重启后 `docker logs dsh-relay` 应重新出现 `lan edge: <ip>:43220`。

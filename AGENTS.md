@@ -106,7 +106,7 @@ node tools/version-check.mjs                        # 自检：版本已升 / �
 | 改了什么 | 必跑 |
 |---|---|
 | `relay/src/relay.mjs`（门禁/配对/续期） | `node tools/gate-repro.mjs` → `node tools/relay-rolling-check.mjs` → `node tools/relay-dedupe-check.mjs` → `node tools/relay-pages-theme-check.mjs`；改了协议还要 `node tools/plugin-smoke.mjs` |
-| `tunnel/*` | `node tools/plugin-smoke.mjs`（本地 relay + 假隧道全流程） |
+| `tunnel/*` | `node tools/lan-direct-check.mjs`（局域网直连 + 重连后重新通告）+ `node tools/plugin-smoke.mjs`（本地 relay + 假隧道全流程） |
 | `host.js` | `node tools/plugin-host-identity-check.mjs`（含网关签名规则）+ `plugin-config-check.mjs` + `plugin-smoke.mjs`；重启 Desktop 后用 `plugin-health-rpc.mjs` 确认网关能调通，再用 `plugin-gui-check.mjs` 看界面 |
 | `client.js` / 样式 | `plugin-gui-check.mjs`、`plugin-gui-entry-check.mjs`、`plugin-theme-check.mjs`（对比度） |
 | `.env` / `shared/env.mjs` | `npm run check-env` + `node tools/plugin-config-check.mjs` |

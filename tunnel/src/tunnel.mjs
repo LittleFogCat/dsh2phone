@@ -163,7 +163,11 @@ async function runTunnel() {
   }
 
   // 上次通告的内容（JSON 串），用于在 IP 变化时才重发 lan.announce。
+  // 每次连上 relay 都必须复位：relay 在隧道断开时会清空 lan 信息，沿用旧值
+  // 就再也不会通告，手机在本机 Wi-Fi 下也会被退回公网（大图预览因此变慢）。
   let announcedLan = null;
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let lanWatch = null;
   function sendLanAnnounce() {
     if (ws?.readyState !== 1) return;
     const info = lanEdge.info();
@@ -172,7 +176,12 @@ async function runTunnel() {
     announcedLan = serialized;
     try { ws.send(JSON.stringify({ t: "lan.announce", lan: info })); } catch { /* ignore */ }
   }
-  const lanWatch = setInterval(() => sendLanAnnounce(), LAN_WATCH_INTERVAL_MS);
+  // 定时器跟着连接走：旧连接关闭时清掉，下一次 hello.ok 重建，否则重连后
+  // 网卡地址变化永远发现不了。
+  function startLanWatch() {
+    if (lanWatch) clearInterval(lanWatch);
+    lanWatch = setInterval(() => sendLanAnnounce(), LAN_WATCH_INTERVAL_MS);
+  }
 
   function connect() {
     log(`connecting ${RELAY_URL} (attempt ${retry + 1})`);
@@ -205,7 +214,9 @@ async function runTunnel() {
           log("relay online, forwarding to", `${UPSTREAM_HOST}:${UPSTREAM_PORT}`);
           // 同步设备白名单（响应是 devices 帧），并通告局域网直连边缘。
           try { ws.send(JSON.stringify({ t: "devices.list" })); } catch { /* ignore */ }
+          announcedLan = null;
           sendLanAnnounce();
+          startLanWatch();
         }
         return;
       }
@@ -257,7 +268,7 @@ async function runTunnel() {
     });
     ws.on("close", () => {
       clearInterval(heartbeat);
-      clearInterval(lanWatch);
+      if (lanWatch) { clearInterval(lanWatch); lanWatch = null; }
       online = false;
       for (const [id, sock] of streams) { sock.destroy(); streams.delete(id); }
       if (closedByUs) return;
@@ -270,7 +281,7 @@ async function runTunnel() {
 
   process.on("SIGINT", () => {
     closedByUs = true;
-    clearInterval(lanWatch);
+    if (lanWatch) clearInterval(lanWatch);
     try { lanEdge.close(); } catch { /* ignore */ }
     try { ws?.close(); } catch { /* ignore */ }
     process.exit(0);

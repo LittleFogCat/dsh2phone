@@ -119,6 +119,38 @@ function waitPort(port, timeoutMs = 15_000) {
   });
 }
 
+/** 等端口被释放（重启 relay 前用：Windows 上 kill 到端口真正关闭有一小段延迟）。 */
+function waitPortClosed(port, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const attempt = () => {
+      const socket = net.connect(port, "127.0.0.1");
+      socket.once("connect", () => {
+        socket.destroy();
+        if (Date.now() - started > timeoutMs) reject(new Error(`port ${port} still open after ${timeoutMs}ms`));
+        else setTimeout(attempt, 100);
+      });
+      socket.once("error", () => { socket.destroy(); resolve(); });
+    };
+    attempt();
+  });
+}
+
+/** 启动 relay（同一个 STATE_DIR 会重新加载预置的设备白名单）。 */
+async function startRelay() {
+  relay = spawn(process.execPath, [join(root, "relay/src/relay.mjs")], {
+    env: {
+      ...process.env,
+      RELAY_DATA_PORT: String(DATA_PORT),
+      RELAY_CONTROL_PORT: String(CONTROL_PORT),
+      DSH_TUNNEL_KEY: KEY,
+      RELAY_STATE_DIR: STATE_DIR,
+    },
+    stdio: "inherit",
+  });
+  await waitPort(CONTROL_PORT);
+}
+
 // ---------- HTTP(S) helpers（不用 fetch：需要精确控制原始头 / 忽略自签证书） ----------
 /** 明文 HTTP（relay 数据面本地端口就是明文）。 */
 function httpRequest({ port, path, headers = {} }) {
@@ -212,17 +244,7 @@ async function main() {
   fakeDsh = await startFakeDsh();
   log(`fake DSH on :${DSH_PORT}`);
 
-  relay = spawn(process.execPath, [join(root, "relay/src/relay.mjs")], {
-    env: {
-      ...process.env,
-      RELAY_DATA_PORT: String(DATA_PORT),
-      RELAY_CONTROL_PORT: String(CONTROL_PORT),
-      DSH_TUNNEL_KEY: KEY,
-      RELAY_STATE_DIR: STATE_DIR,
-    },
-    stdio: "inherit",
-  });
-  await waitPort(CONTROL_PORT);
+  await startRelay();
   log(`relay on :${DATA_PORT}/:${CONTROL_PORT}`);
 
   tunnel = spawn(process.execPath, [join(root, "tunnel/src/tunnel.mjs"), "run"], {
@@ -350,6 +372,27 @@ async function main() {
   assert(forged.statusLine.includes("403"), "LAN edge rejects forged device cookies");
 
   control.close();
+
+  // 7. 隧道重连后必须重新通告。relay 断开时会清空 lan 信息；隧道若沿用
+  //    "这台机器已经通告过" 的缓存（旧实现的 bug），重连后就再也不会发
+  //    lan.announce——手机在同一个 Wi-Fi 下也只能退回公网，大图预览慢到十几秒。
+  log("restarting relay to force a tunnel reconnect");
+  relay.kill();
+  await waitPortClosed(CONTROL_PORT);
+  await startRelay();
+  let reannounced = null;
+  for (let i = 0; i < 60 && reannounced === null; i++) {
+    try {
+      const res = await httpRequest({ port: DATA_PORT, path: "/dsh-lan", headers: { cookie: `dshdev=${DEVICE_COOKIE}` } });
+      const parsed = JSON.parse(res.body).lan;
+      if (parsed) reannounced = parsed;
+    } catch { /* relay 还没就绪，继续等 */ }
+    if (reannounced === null) await sleep(500);
+  }
+  assert(reannounced !== null, "tunnel re-announces the LAN edge after a relay restart");
+  assert(reannounced && reannounced.port === LAN_PORT, "re-announcement still carries the LAN edge port");
+  assert(reannounced && reannounced.fp === lan.fp, "re-announcement keeps the same certificate fingerprint");
+
   log("LAN CHECK PASS");
   cleanup();
   process.exit(0);
