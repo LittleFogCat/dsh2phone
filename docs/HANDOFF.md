@@ -685,3 +685,30 @@ DSH 自己的重连只会朝同一个已经不可达的地址重试，永远不�
 
 **构建环境**：本机 `JAVA_HOME` 默认还是 JDK 11，AGP 8.7 要求 17+；构建前先
 `$env:JAVA_HOME='C:\Program Files\Java\jdk-21.0.10'`（SDK 路径读 `mobile/android/local.properties`）。
+
+### 2026-12-04 Android 1.3.7：上传前压缩图片（PNG 截图 → JPEG，约 1/10）
+
+**背景**：手机发来的截图多是 PNG（实测 IHDR colorType=6、2–4 MB，例如 3938 KB），进入 DSH 后
+每次预览都要按**原图整份**传输；公网出口只有约 4 Mbps，4 MB ≈ 8 秒。同一张图重编码成 JPEG q85
+实测 260 KB、WebP q85 149 KB。
+
+**做法**（`ImageShrinker` + 文件选择回调）：
+
+- 只处理 **PNG ≥300 KB / JPEG ≥1.5 MB**；GIF（会丢动画）、WebP、SVG、透明图（抽样透明像素 >2%）
+  保持原样；
+- 长边 >2560 时按 2 的幂降采样；EXIF 方向摆正；RGBA 截图（alpha 全 255）铺白底后编码 **JPEG q85**；
+- 输出到 `cacheDir/uploads/`，走已有 FileProvider（`file_paths.xml` 加 `<cache-path>`），24 小时自动清理；
+- 任何异常（解码失败、OOM、provider 拒绝、压完反而更大）都回退原图——**压缩绝不阻塞上传**；
+- 设置页新增「上传前压缩图片」，默认开（`AppPrefs.shrinkUploads`）。
+
+**为什么不用后台 watcher 异步压**：改写工作区里的图会踩半截读（写成过程中的文件）、扩展名/MIME
+错配（DSH 预览按扩展名给类型）、内容寻址被破坏（`~/.dsh/attachments/v1/objects/<sha256>` 文件名
+就是哈希）和生成竞态。上传时压缩发生在**进入 DSH 之前**，落盘即唯一版本，没有竞态。
+
+**验证**：`gradlew :app:testDebugUnitTest` 通过（新增 `ImageShrinkerTest` 7 项：PNG/JPEG/WebP/GIF
+判定、MIME 缺失时按扩展名兜底、采样率、输出文件名）；release 包 `dsh2phone-1.3.7-release.apk`
+（2 408 357 B，sha256 `50570c88…cb77`）已上传 `/dsh2phone/`，`latest.json` versionCode=20，公网下载
+校验一致。
+
+**另一条软约束**：`~/.dsh/AGENTS.md` 增加「截图与图片」约定（默认 JPEG q80 / WebP、长边 ≤1600、
+别直接发几 MB 的 PNG）——只影响之后生成的图，靠模型自觉，不是硬检查。

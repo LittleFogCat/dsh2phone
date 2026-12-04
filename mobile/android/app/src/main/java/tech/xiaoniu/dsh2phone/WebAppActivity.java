@@ -413,7 +413,27 @@ public final class WebAppActivity extends AppCompatActivity {
                     uris = new Uri[]{data.getData()};
                 }
             }
-            callback.onReceiveValue(uris);
+            final Uri[] picked = uris;
+            if (picked == null || !AppPrefs.shrinkUploads(this)) {
+                callback.onReceiveValue(picked);
+                return;
+            }
+            // 压缩在后台线程做：选图后最多多等几百毫秒，但上传和后续预览都小一个数量级。
+            // ImageShrinker 内部有任何异常都返回 null，这里逐个回退原 Uri，绝不让上传失败。
+            new Thread(() -> {
+                Uri[] out = new Uri[picked.length];
+                for (int i = 0; i < picked.length; i++) {
+                    Uri shrunk = null;
+                    try {
+                        shrunk = ImageShrinker.shrinkForUpload(this, picked[i]);
+                    } catch (Throwable ignored) {
+                        // 回退原图。
+                    }
+                    out[i] = shrunk != null ? shrunk : picked[i];
+                }
+                final Uri[] compressed = out;
+                runOnUiThread(() -> callback.onReceiveValue(compressed));
+            }, "dsh2phone-shrink").start();
         });
 
         configureWebView();

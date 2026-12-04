@@ -3,4 +3,8 @@
     <files-path
         name="updates"
         path="updates/" />
+    <!-- 上传前压缩后的图片副本：交给 WebView 读取，24 小时后自动清理。 -->
+    <cache-path
+        name="uploads"
+        path="uploads/" />
 </paths>

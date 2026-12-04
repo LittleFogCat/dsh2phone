@@ -13,6 +13,17 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.7.7] - 2026-12-04
+
+### 变更
+
+- feat(mobile)：上传前压缩图片（默认开，设置可关）。手机截图 2–4 MB 的 PNG 压成 JPEG
+  （长边 ≤2560、q85），通常只剩 200–400 KB，上传和之后在 DSH 里打开都快一个数量级。
+  只在选图后压一次、失败自动回退原图，不碰工作区文件，因此没有“agent 读到半截/类型错配”的竞态。
+- test(mobile)：`ImageShrinkerTest` 7 项（PNG/JPEG/WebP/GIF 判定、MIME 缺失按扩展名、采样率、文件名）。
+- Android 1.3.7（versionCode 20）release 包已发布到 `/dsh2phone/`，`latest.json` 同步。
+- docs：HANDOFF 记录做法与“为什么不用后台 watcher”。
+
 ## [1.7.6] - 2026-12-04
 
 ### 变更

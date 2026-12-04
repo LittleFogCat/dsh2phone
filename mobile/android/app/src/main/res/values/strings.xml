@@ -100,6 +100,9 @@
     <string name="settings_lan_direct">局域网直连</string>
     <string name="settings_lan_direct_desc">同一局域网时优先直连电脑，绕过公网中继。关闭后即使在同一局域网也走公网，便于测试。</string>
     <string name="settings_lan_direct_changed">已保存；重新进入 DSH 生效</string>
+    <string name="settings_shrink_uploads">上传前压缩图片</string>
+    <string name="settings_shrink_uploads_desc">手机截图多是 2–4 MB 的 PNG，上传前压成 JPEG（长边 ≤2560）通常只剩 200–400 KB：上传更快，之后在 DSH 里打开也快一个数量级。关闭则原图上传。</string>
+    <string name="settings_shrink_uploads_changed">已保存；下次选图生效</string>
     <string name="settings_security_section">安全</string>
     <string name="settings_about_section">关于</string>
     <string name="settings_no_pairing">尚未配对。请回到主页扫描二维码。</string>
