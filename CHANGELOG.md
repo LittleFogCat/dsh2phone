@@ -13,6 +13,17 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.7.6] - 2026-12-04
+
+### 变更
+
+- fix(mobile)：直连页离开 Wi-Fi / 直连断网后卡在「重新连接中」不恢复。新增 `LanWatchdog`：
+  直连页加载后每 4 秒探活一次（免认证 hello + 证书指纹），连续 3 次失败自动 `lanFallback()`
+  切回公网；`onPause` 停表、`onResume` 重新开始。
+- test(mobile)：`LanWatchdogTest` 4 项（连续失败到阈值才回落、成功清零、阈值夹到 1、reset）。
+- Android 1.3.6（versionCode 19）release 包已发布到 `/dsh2phone/`，`latest.json` 同步。
+- docs：HANDOFF 记录该故障的现象、根因、修复与真机验证步骤。
+
 ## [1.7.5] - 2026-12-04
 
 ### 变更

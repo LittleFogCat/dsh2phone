@@ -138,11 +138,11 @@ manifest 格式：
 
 ```json
 {
-  "versionCode": 18,
-  "versionName": "1.3.5",
-  "apkUrl": "dsh2phone-1.3.5-release.apk",
+  "versionCode": 19,
+  "versionName": "1.3.6",
+  "apkUrl": "dsh2phone-1.3.6-release.apk",
   "sha256": "<APK SHA-256>",
-  "size": 2405197,
+  "size": 2405601,
   "notes": "本次更新说明"
 }
 ```

@@ -658,3 +658,30 @@ XHR 401 原样透传、铸不出来 → 403「配对已过期」/ 不含英文�
 
 **部署注意**：改的是 tunnel，必须重启本机隧道进程才生效（`cd tunnel && node src/tunnel.mjs`，或重启
 自启脚本）；重启后 `docker logs dsh-relay` 应重新出现 `lan edge: <ip>:43220`。
+
+### 2026-12-04 Android 1.3.6：直连页离开 Wi-Fi 后卡在「重新连接中」
+
+**现象**：在同一个 Wi-Fi 下用局域网直连，走出家门（切到蜂窝）后页面停在侧栏底部的
+「重新连接中…」，几分钟也不恢复；退回主页再「进入 DSH」才正常。生产日志能对上：03:30–08:31
+公网 nginx 一条 `/dsh/` 请求都没有（说明页面还在直连 origin 上），08:31 用户从主页重新进入时
+先 `latest.json` / `dsh-pair` / `dsh-lan`，之后才 `GET /dsh/` 落到公网。
+
+**根因**：页面加载在直连 origin（`https://<PC_IP>:43220/`）之后，离开 Wi-Fi 不会产生主框架导航，
+`WebAppActivity.onReceivedError` 里那段「直连不可达就 `lanFallback()`」只对**主框架**错误生效；
+DSH 自己的重连只会朝同一个已经不可达的地址重试，永远不换 origin → 永久卡住。
+
+**修复**（App 1.3.6 / versionCode 19）：新增 `LanWatchdog`，`WebAppActivity` 在直连页加载后每 4 秒
+用 `LanDirect.probe()`（免认证 hello + 证书指纹校验）探一次；连续 3 次失败（成功一次清零）就调用
+既有的 `lanFallback()` 切回公网。`onPause` / `onDestroy` / 回退时停表，`onResume` 重新开始，
+从后台回来也能救。
+
+**验证**：`gradlew :app:testDebugUnitTest` 通过（新增 `LanWatchdogTest` 4 项：连续失败到阈值才
+回落、成功清零、阈值夹到 1、reset 清计数）；`assembleRelease` 产出
+`mobile/dist/dsh2phone-1.3.6-release.apk`（2 405 601 B，sha256 `bbbc4c90…759a`），已连同
+`latest.json`（versionCode 19）上传到服务端 `/dsh2phone/`，公网下载后 sha256 校验一致。
+
+**真机验证**：装 1.3.6 后在直连状态下关掉 Wi-Fi（切蜂窝），页面应在约 12–15 秒内自动落到公网
+并显示「已切回公网」横幅，不再需要手动重进。
+
+**构建环境**：本机 `JAVA_HOME` 默认还是 JDK 11，AGP 8.7 要求 17+；构建前先
+`$env:JAVA_HOME='C:\Program Files\Java\jdk-21.0.10'`（SDK 路径读 `mobile/android/local.properties`）。

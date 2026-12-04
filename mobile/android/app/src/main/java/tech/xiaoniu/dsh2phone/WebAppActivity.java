@@ -230,6 +230,12 @@ public final class WebAppActivity extends AppCompatActivity {
     private String directOrigin;
     private String directFp;
     private boolean lanFallback;
+    /** 直连看门狗：直连页加载后每隔几秒探一次边缘，连不上就回落公网（见 LanWatchdog）。 */
+    private static final long LAN_WATCH_INTERVAL_MS = 4000;
+    private static final int LAN_WATCH_TIMEOUT_MS = 2500;
+    private final LanWatchdog lanWatchdog = new LanWatchdog();
+    private final Runnable lanWatchTick = this::probeLanOnce;
+    private boolean lanWatchRunning;
     /** 本次加载是否允许局域网直连；设置页切换后由 onResume 处理。 */
     private boolean lanDirectEnabledAtLoad;
     private boolean sslDialogShown;
@@ -479,6 +485,7 @@ public final class WebAppActivity extends AppCompatActivity {
                         + (android.os.SystemClock.elapsedRealtime() - createdAt)
                         + "ms direct=" + (result != null));
                 webView.loadUrl(entryUrl);
+                if (result != null) startLanWatch();
             });
         });
     }
@@ -486,6 +493,7 @@ public final class WebAppActivity extends AppCompatActivity {
     /** 直连不可用（断网 / 指纹不匹配）时回退公网中继；每个会话只回退一次。 */
     private void lanFallback() {
         if (directOrigin == null || lanFallback) return;
+        stopLanWatch();
         lanFallback = true;
         directOrigin = null;
         directFp = null;
@@ -494,6 +502,47 @@ public final class WebAppActivity extends AppCompatActivity {
         injectCookies();
         showBanner(R.string.web_lan_fallback, R.string.web_retry, false, () -> webView.loadUrl(entryUrl));
         webView.loadUrl(entryUrl);
+    }
+
+    /** 直连页加载完成后开始看守：中途离开 Wi-Fi 时页面只会对死地址重试，靠这里回落公网。 */
+    private void startLanWatch() {
+        if (directOrigin == null) return;
+        lanWatchdog.reset();
+        lanWatchRunning = true;
+        uiHandler.removeCallbacks(lanWatchTick);
+        uiHandler.postDelayed(lanWatchTick, LAN_WATCH_INTERVAL_MS);
+    }
+
+    private void stopLanWatch() {
+        lanWatchRunning = false;
+        uiHandler.removeCallbacks(lanWatchTick);
+    }
+
+    /** 一次异步探活；连续 {@link LanWatchdog#DEFAULT_THRESHOLD} 次失败即回落公网。 */
+    private void probeLanOnce() {
+        if (!lanWatchRunning || directOrigin == null || isFinishing() || isDestroyed()) return;
+        final String origin = directOrigin;
+        final String fp = directFp;
+        lanExecutor.execute(() -> {
+            boolean reachable = false;
+            try {
+                reachable = LanDirect.probe(origin, fp, LAN_WATCH_TIMEOUT_MS);
+            } catch (Throwable ignored) {
+                // probe 内部已经吞异常，这里只是兜底。
+            }
+            final boolean alive = reachable;
+            uiHandler.post(() -> {
+                if (!lanWatchRunning || directOrigin == null) return;
+                if (lanWatchdog.record(alive)) {
+                    if (isDebugBuild()) {
+                        android.util.Log.d("Dsh2PhoneWeb", "lan watchdog: direct origin unreachable, fallback");
+                    }
+                    lanFallback();
+                    return;
+                }
+                uiHandler.postDelayed(lanWatchTick, LAN_WATCH_INTERVAL_MS);
+            });
+        });
     }
 
     private boolean isDirectUrl(String url) {
@@ -632,6 +681,8 @@ public final class WebAppActivity extends AppCompatActivity {
             webView.resumeTimers();
             webView.invalidate();
             injectPageHooks(webView);
+            // 从后台回来时直连地址可能已经不可达（离开家 / Wi-Fi 换了）：重新开始看守。
+            if (directOrigin != null) startLanWatch();
             // 某些 SystemUI 在 activity resume 时会重置状态栏，重新按当前页面色上色。
             if (lastBarColor != Color.TRANSPARENT) applyBarColors(lastBarColor);
             // 后台回来偶发空白 surface：探一次 DOM，空了就重载。
@@ -644,6 +695,7 @@ public final class WebAppActivity extends AppCompatActivity {
         if (webView == null || pairing == null) return;
         if (!enabled && directOrigin != null) {
             // 正在直连：立刻切回公网，避免继续复用已建立的直连会话。
+            stopLanWatch();
             directOrigin = null;
             directFp = null;
             lanFallback = false;
@@ -659,6 +711,7 @@ public final class WebAppActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        stopLanWatch();
         if (webView != null) webView.onPause();
         super.onPause();
     }
@@ -1237,6 +1290,7 @@ public final class WebAppActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        stopLanWatch();
         uiHandler.removeCallbacks(suppressKeyboard);
         uiHandler.removeCallbacks(backTimeout);
         uiHandler.removeCallbacks(loadingTimeout);
