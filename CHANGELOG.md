@@ -26,8 +26,9 @@
   显示加载态；以前只在后台重新 loadUrl，横幅一直留在页面上。
 - test(mobile)：`PullRefreshMathTest` 5 项（触摸阈值内不动、阻尼缩放、封顶、75% 才触发、
   刷新停留位置）；`mobile-e2e.mjs` 新增 `MOBILE_E2E_RELOAD=1` 下拉重载断言。
-- Android 1.3.8（versionCode 21）release 包构建通过（含 `lintVitalRelease`），真机验证步骤
-  见 `docs/HANDOFF.md`（本机无 adb 设备，尚未复验）。
+- Android 1.3.8（versionCode 21）release 包已发布到 `/dsh2phone/`：2 410 805 B，sha256
+  `27a177ba…57a9`，`latest.json` versionCode=21；服务端自测两条 APK 链接均 200 且大小一致。
+  真机验证步骤见 `docs/HANDOFF.md`（本机无 adb 设备，尚未复验）。
 
 ## [1.7.7] - 2026-12-04
 
