@@ -13,6 +13,7 @@
 - **菜单不闪退**：按钮/菜单触发器不触发“点页面收键盘”，`hideKeyboard` 不再 `clearFocus`；模型选择菜单可正常停留。
 - **长按复制**：显式打开 WebView 的 long-clickable，长按文本会弹出 Copy / Share / Select all 选择条；
 - **二次进入秒开**：返回主页时保留 WebView Activity（不 finish），再次进入只把已有实例提到前台，不重新请求 `/dsh/`；
+- **下拉重新加载**（1.3.8 起）：页面已经在顶部时继续往下拖，松手整页重载——错误页、错乱页、渲染卡住都能自救，不用再强杀 App；探测由 App 发起（`elementFromPoint` 找手指下的滚动容器），页面 JS 不可用时按失败状态兜底放行。上次是错误/离线状态时，再次点「进入 DSH」也会自动重试一次；
 - **状态栏**：AndroidX EdgeToEdge，系统栏透明，根布局铺到状态栏下方；页面背景取样（顶部元素/祖先）后设置根布局颜色，并明确切换图标明暗；
 - **自动检查更新**：进入主页（含从后台恢复）读取同源 `/dsh2phone/latest.json`，15s 冷却；失败自动重试 2 次，不把一次失败当成已检查；
 - **自动升级**：进入主页读取同源 `/dsh2phone/latest.json`，有新版本时 App 内下载、SHA-256 校验并交给系统安装器；
@@ -24,7 +25,7 @@
 - **局域网直连开关**（1.2.2 起）：设置页可以关闭「局域网直连」；关闭后即使手机和电脑在同一局域网也强制走公网，便于验证公网链路或对比两条链路的性能；
 - 可以显式信任某个主机的证书（仅用于“IP 直连但证书签给域名”的应急场景，默认关闭）。
 
-包名：`tech.xiaoniu.dsh2phone`；应用名：`MobiDSH`（中文 `移鲸`）；版本：`1.3.7`（versionCode 20）。
+包名：`tech.xiaoniu.dsh2phone`；应用名：`MobiDSH`（中文 `移鲸`）；版本：`1.3.8`（versionCode 21）。
 
 ## 和现有链路的关系
 
@@ -200,7 +201,7 @@ cd mobile/android
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-覆盖：配对 URL 校验、Set-Cookie 解析（含 `Expires` 逗号 / 多 cookie / Domain 校验）、HTML 提取、UA、PairingClient 的成功/过期/拒绝/503/500/取消/正文截断、局域网直连候选解析与指纹归一化，共 38 个用例。
+覆盖：配对 URL 校验、Set-Cookie 解析（含 `Expires` 逗号 / 多 cookie / Domain 校验）、HTML 提取、UA、PairingClient 的成功/过期/拒绝/503/500/取消/正文截断、局域网直连候选解析与指纹归一化、下拉阻尼/触发阈值，共 59 个用例。
 
 返回键的页面侧逻辑（提取 `WebAppActivity.BACK_DISMISS_JS` 用极简 DOM 夹具跑，不需要设备）：
 
@@ -218,6 +219,16 @@ node tools/mobile-e2e.mjs
 
 脚本会起本地 relay + 假隧道 + 模拟 DSH，自动批准 PC 确认，并用 adb 驱动 App：深链 → 确认 → 原生配对 → WebView 进入 `/dsh/` → 回主页。截图在 `mobile/dist/`（已忽略）。这是本地验证，不碰生产白名单。
 
+可选步骤（默认关闭，按需开）：
+
+| 环境变量 | 验证内容 |
+|---|---|
+| `MOBILE_E2E_LAN=1` | 局域网直连（起真边缘 + 假 DSH，检查 App 走直连且带 cookie） |
+| `MOBILE_E2E_REENTRY=1` | 健康页面再次进入**不**重新请求 `/dsh/`（秒开） |
+| `MOBILE_E2E_RELOAD=1` | 下拉重新加载（从 WebView 中间往下拖，`/dsh/` 必须重新请求一次） |
+| `MOBILE_E2E_IME=1` | 键盘：进入不弹、点输入框弹、发送后收 |
+| `MOBILE_E2E_SELECTION=1` | 长按文本选择条 |
+
 ## 目录
 
 ```
@@ -226,6 +237,8 @@ mobile/android/
 │  ├─ MainActivity.java          主页 / 扫码入口 / 深链 / 状态探测
 │  ├─ PairActivity.java          原生配对等待页
 │  ├─ WebAppActivity.java        全屏受控 WebView / 状态栏配色 / 键盘处理 / 返回键（先关浮层）
+│  ├─ PullRefreshLayout.java     下拉重新加载（自定义 View，无额外依赖）
+│  ├─ PullRefreshMath.java       下拉阻尼/触发阈值（纯 Java，可单测）
 │  ├─ UpdateManager.java         latest.json 检查 + 原生下载 + 安装
 │  ├─ SettingsActivity.java      配对 / 证书 / 诊断
 │  ├─ PairUrl.java               二维码链接校验（纯 Java）

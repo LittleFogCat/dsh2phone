@@ -712,3 +712,40 @@ DSH 自己的重连只会朝同一个已经不可达的地址重试，永远不�
 
 **另一条软约束**：`~/.dsh/AGENTS.md` 增加「截图与图片」约定（默认 JPEG q80 / WebP、长边 ≤1600、
 别直接发几 MB 的 PNG）——只影响之后生成的图，靠模型自觉，不是硬检查。
+
+### 2026-12-07 Android 1.3.8：下拉重新加载网页 + 再次进入自动重试
+
+**现象**：电脑端连接失败时进网页是一个错乱/错误页；退回主页再点「进入 DSH」还是同一个坏页面，
+只能强杀 App 再重开。原因是 `WebAppActivity.intent()` 用 `FLAG_ACTIVITY_REORDER_TO_FRONT`
+复用已有实例，`onResume` 不重新加载——这是「二次进入秒开」的代价，但页面坏掉时就成了死路。
+
+**做法**：
+
+- 新增 `PullRefreshLayout`（自定义 `FrameLayout`，**不引新依赖**）：包住 WebView，页面已在顶部时
+  继续下拉，松手整页重载。第一个子 View 是提示条（画在 WebView 后面），内容 `translationY`
+  下移时露出来；阈值/阻尼在 `PullRefreshMath`（纯 Java，5 项单测）。
+- 「能不能下拉」是**异步探测**：`elementFromPoint` 从手指位置往外找第一个
+  `overflow-y:auto|scroll` 且 `scrollHeight>clientHeight` 的容器，`scrollTop<=1` 才允许；坐标用页面
+  自己的 `devicePixelRatio` 换算（不按系统 density，避免探测点落偏）。探测回来之前手势照常交给
+  WebView，等下一次 MOVE 再接管——宁可晚半帧，也不把正常滚动抢成刷新。DSH 的会话列表是内层
+  div 滚动，`WebView.getScrollY()` 恒为 0，所以只能问页面。
+- 页面不回话（渲染进程卡死 / JS 不可用）时**保守放行**：只有 `pageFailed`、还没 commit、
+  或错误横幅可见时才允许下拉；正常页面宁可少一个手势，也不误触重载。
+- `reloadPage()` 是统一入口：下拉刷新、错误横幅「重试」、加载超时「重试」都走它；优先重载当前
+  地址（错误页/卡住的页面都停在同一个 URL 上），拿不到可用地址才回入口地址。
+- 再次进入自动重试：`onPause` 记 `resumedPaused`，`onResume` 发现「上次离开时 `pageFailed`
+  或横幅可见」就重载一次；健康页面仍然不重载（`MOBILE_E2E_REENTRY` 的断言不变）。
+- 失败标记来源：`onReceivedError`、`onReceivedHttpError`（主框架 4xx/5xx）、标题命中
+  「未知设备 / 设备已被停用 / 无效的访问方式 / 电脑端连接中」。
+
+**为什么不直接用 `SwipeRefreshLayout`**：本机构建环境长期离线（Gradle 依赖全在
+`.gradle-home` 缓存里，`dl.google.com` 走不通），多一条 androidx 依赖会让构建直接失败；
+标准 View 能力已经够用，还能把阈值逻辑拆出来单测。
+
+**验证**：`:app:testDebugUnitTest`（59 项，新增 `PullRefreshMathTest` 5 项）+
+`:app:assembleRelease`（含 `lintVitalRelease`）通过，产出 `dsh2phone-1.3.8-release.apk`；
+`tools/mobile-e2e.mjs` 新增 `MOBILE_E2E_RELOAD=1`（从 WebView 中间往下拖，断言 `/dsh/` 重新
+请求一次）。**本机没有 adb 设备、模拟器在沙箱里起不来（AVD 在 `C:\android_avd`，沙箱只允许写
+工作区），真机步骤待复验**：装 1.3.8 → 断开电脑端隧道 → 进网页看到「电脑端连接中」→ 恢复隧道 →
+① 页面顶部下拉，应出现「松开重新加载」并整页重载；② 退回主页再点「进入 DSH」，应自动重载一次
+（而不是停在错误页）。健康页面下拉同样生效，但二次进入仍是秒开。

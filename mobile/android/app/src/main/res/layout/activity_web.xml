@@ -6,11 +6,49 @@
     android:layout_height="match_parent"
     android:background="@color/app_background">
 
-    <WebView
-        android:id="@+id/webView"
+    <!-- 下拉重新加载：内容（WebView）整体下移时露出后面这条提示 -->
+    <tech.xiaoniu.dsh2phone.PullRefreshLayout
+        android:id="@+id/pullRefresh"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@color/app_background" />
+        android:layout_height="match_parent">
+
+        <FrameLayout
+            android:id="@+id/refreshHeader"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/refresh_header_height"
+            android:paddingTop="14dp">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|center_horizontal"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ProgressBar
+                    android:id="@+id/refreshSpinner"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:indeterminateTint="@color/brand"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/refreshHint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/web_reload_pull"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <WebView
+            android:id="@+id/webView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/app_background" />
+    </tech.xiaoniu.dsh2phone.PullRefreshLayout>
 
     <ProgressBar
         android:id="@+id/progress"

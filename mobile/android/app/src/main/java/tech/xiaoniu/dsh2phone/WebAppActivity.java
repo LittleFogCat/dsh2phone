@@ -157,6 +157,7 @@ public final class WebAppActivity extends AppCompatActivity {
     private Pairing pairing;
 
     private FrameLayout webRoot;
+    private PullRefreshLayout pullRefresh;
     private WebView webView;
     private ProgressBar progress;
     private MaterialCardView banner;
@@ -172,6 +173,10 @@ public final class WebAppActivity extends AppCompatActivity {
 
     /** 页面是否已经真正绘制过；用于 onResume 后检查 WebView 是否白屏。 */
     private boolean pageCommitted;
+    /** 最近一次主文档加载是否失败（网络错误 / 4xx / 5xx / 认证错误页）。 */
+    private boolean pageFailed;
+    /** 上一次前台之后是否进过后台或别的 Activity：用来区分「首次进入」和「再次进入」。 */
+    private boolean resumedPaused;
     private long blankCheckToken;
     private long lastBlankReloadAt;
     private static final long LOADING_TIMEOUT_MS = 10_000;
@@ -330,6 +335,91 @@ public final class WebAppActivity extends AppCompatActivity {
         webView.reload();
     }
 
+    /**
+     * 重新加载网页：下拉刷新、错误横幅的「重试」、加载超时的「重试」都走这里。
+     *
+     * 优先重载当前地址（错误页/卡住的页面都停在同一个 URL 上），拿不到可用地址时退回入口
+     * 地址。这样「电脑端恢复了，但手机还停在错乱页」不用强杀 App 也能自己恢复。
+     */
+    private void reloadPage() {
+        if (webView == null) return;
+        pullRefresh.finishRefresh();
+        hideBanner();
+        pageFailed = false;
+        pageCommitted = false;
+        showLoading();
+        String current = webView.getUrl();
+        if (current != null && (current.startsWith("http://") || current.startsWith("https://"))) {
+            // 用 reload() 而不是 loadUrl(current)：不写 URL 历史，返回键语义不变。
+            // （多一条历史记录会让「返回主页」先回到这一页，看起来像返回键失灵。）
+            webView.reload();
+            return;
+        }
+        if (entryUrl != null) {
+            webView.loadUrl(entryUrl);
+            return;
+        }
+        webView.reload();
+    }
+
+    /**
+     * 下拉刷新前的探测：手指下面这块内容还能不能往上滚。
+     *
+     * DSH 的会话列表是内层 div 滚动，WebView 自己的 scrollY 恒为 0，只能问页面。用
+     * elementFromPoint 从手指位置往外找第一个可滚动容器：它已经在顶部才允许下拉刷新，
+     * 否则这次手势还给页面正常滚动。坐标按页面自己的 devicePixelRatio 换算（不按系统
+     * density，避免 WebView 缩放/不同 DPR 下探测点落到别处）。
+     *
+     * 页面不回话（渲染进程卡死）时一律保守处理：只有处在失败/未完成状态才放行——
+     * 那种时候下拉刷新是用户唯一的出路；正常页面宁可少一个手势，也不能把滚动抢成刷新。
+     */
+    private void probeCanPull(float contentX, float contentY, PullRefreshLayout.Callback callback) {
+        if (webView == null) {
+            callback.onResult(false);
+            return;
+        }
+        int x = Math.round(contentX);
+        int y = Math.round(contentY);
+        String js = "(function(){try{"
+                + "var dpr=window.devicePixelRatio||1;"
+                + "var el=document.elementFromPoint(" + x + "/dpr," + y + "/dpr);"
+                + "if(!el)return 'unknown';"
+                + "while(el&&el!==document.body&&el!==document.documentElement){"
+                + "var oy=getComputedStyle(el).overflowY;"
+                + "if((oy==='auto'||oy==='scroll'||oy==='overlay')"
+                + "&&el.scrollHeight>el.clientHeight+2){"
+                + "return el.scrollTop<=1?'top':'scrolled';}"
+                + "el=el.parentElement;}"
+                + "var se=document.scrollingElement||document.documentElement;"
+                + "return (se&&se.scrollTop>1)?'scrolled':'top';"
+                + "}catch(e){return 'unknown';}})()";
+        final boolean[] answered = {false};
+        final Runnable fallback = () -> {
+            if (answered[0]) return;
+            answered[0] = true;
+            callback.onResult(isPageBroken());
+        };
+        uiHandler.postDelayed(fallback, 250);
+        webView.evaluateJavascript(js, value -> {
+            uiHandler.removeCallbacks(fallback);
+            if (answered[0]) return;
+            answered[0] = true;
+            String state = value == null ? "" : value.replace("\"", "").trim();
+            if ("top".equals(state)) {
+                callback.onResult(true);
+            } else if ("scrolled".equals(state)) {
+                callback.onResult(false);
+            } else {
+                callback.onResult(isPageBroken());
+            }
+        });
+    }
+
+    /** 页面是否处在「已经坏了」的状态：加载失败、还没绘制出来、或者正显示错误横幅。 */
+    private boolean isPageBroken() {
+        return pageFailed || !pageCommitted || (banner != null && banner.getVisibility() == View.VISIBLE);
+    }
+
     private final class NativeBridge {
         @JavascriptInterface
         public void setPageBackground(String color) {
@@ -376,15 +466,16 @@ public final class WebAppActivity extends AppCompatActivity {
         banner = findViewById(R.id.banner);
         bannerText = findViewById(R.id.bannerText);
         bannerAction = findViewById(R.id.bannerAction);
+        pullRefresh = findViewById(R.id.pullRefresh);
         webView = findViewById(R.id.webView);
         loadingView = findViewById(R.id.loadingView);
         loadingTitle = findViewById(R.id.loadingTitle);
         loadingHint = findViewById(R.id.loadingHint);
         loadingRetry = findViewById(R.id.loadingRetry);
-        loadingRetry.setOnClickListener(v -> {
-            showLoading();
-            if (entryUrl != null && webView != null) webView.loadUrl(entryUrl);
-        });
+        loadingRetry.setOnClickListener(v -> reloadPage());
+        // 下拉重新加载：错误页/卡死的页面也能用（不依赖页面自己的 JS 是否还能跑）。
+        pullRefresh.setOnRefreshListener(this::reloadPage);
+        pullRefresh.setProbe(this::probeCanPull);
 
         applyInsets();
         applyFallbackBars();
@@ -520,7 +611,7 @@ public final class WebAppActivity extends AppCompatActivity {
         activeOrigin = pairing.origin;
         entryUrl = pairing.entryUrl();
         injectCookies();
-        showBanner(R.string.web_lan_fallback, R.string.web_retry, false, () -> webView.loadUrl(entryUrl));
+        showBanner(R.string.web_lan_fallback, R.string.web_retry, false, this::reloadPage);
         webView.loadUrl(entryUrl);
     }
 
@@ -696,6 +787,9 @@ public final class WebAppActivity extends AppCompatActivity {
             lanDirectEnabledAtLoad = wantDirect;
             applyLanDirectSetting(wantDirect);
         }
+        // 只有「从后台/别的页面回来」才算再次进入；首次 onCreate 后的那次 onResume 不算。
+        boolean reentered = resumedPaused;
+        resumedPaused = false;
         if (webView != null) {
             webView.onResume();
             webView.resumeTimers();
@@ -705,8 +799,14 @@ public final class WebAppActivity extends AppCompatActivity {
             if (directOrigin != null) startLanWatch();
             // 某些 SystemUI 在 activity resume 时会重置状态栏，重新按当前页面色上色。
             if (lastBarColor != Color.TRANSPARENT) applyBarColors(lastBarColor);
-            // 后台回来偶发空白 surface：探一次 DOM，空了就重载。
-            if (pageCommitted) checkBlankPage();
+            if (reentered && (pageFailed || banner.getVisibility() == View.VISIBLE)) {
+                // 上次出去时页面是错误/离线状态：再次进入直接重试一次，
+                // 而不是把坏页面原样提回前台（以前只能强杀 App）。
+                reloadPage();
+            } else if (pageCommitted) {
+                // 后台回来偶发空白 surface：探一次 DOM，空了就重载。
+                checkBlankPage();
+            }
         }
     }
 
@@ -732,6 +832,8 @@ public final class WebAppActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         stopLanWatch();
+        // 记下「离开过前台」：onResume 靠它区分首次进入和再次进入。
+        resumedPaused = true;
         if (webView != null) webView.onPause();
         super.onPause();
     }
@@ -800,6 +902,9 @@ public final class WebAppActivity extends AppCompatActivity {
                 if (entryUrl == null || entryUrl.equals(url)) userTouchedPage = false;
                 applyFallbackBars();
                 pageCommitted = false;
+                // 新的一次导航：上一次的失败标记作废，等这次的错误回调再决定。
+                pageFailed = false;
+                pullRefresh.finishRefresh();
                 showLoading();
                 logPerf("pageStarted");
             }
@@ -808,6 +913,7 @@ public final class WebAppActivity extends AppCompatActivity {
             public void onPageCommitVisible(WebView view, String url) {
                 injectPageHooks(view);
                 pageCommitted = true;
+                pullRefresh.finishRefresh();
                 hideLoading();
                 logPerf("commitVisible");
             }
@@ -817,6 +923,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 progress.setVisibility(View.GONE);
                 injectPageHooks(view);
                 pageCommitted = true;
+                pullRefresh.finishRefresh();
                 hideLoading();
                 scheduleKeyboardSuppression();
                 logPerf("pageFinished");
@@ -830,10 +937,13 @@ public final class WebAppActivity extends AppCompatActivity {
                 if (title == null) return;
                 if (title.contains("未知设备") || title.contains("设备已被停用")
                         || title.contains("无效的访问方式")) {
+                    pageFailed = true;
                     showBanner(R.string.web_auth_lost, R.string.web_repair, true, WebAppActivity.this::repair);
                 } else if (title.contains("电脑端连接中")) {
+                    // 隧道离线的中转页：HTTP 是 200，标题是唯一线索；标记失败让再次进入时自动重试。
+                    pageFailed = true;
                     showBanner(R.string.web_offline, R.string.web_retry, false,
-                            () -> webView.loadUrl(entryUrl));
+                            WebAppActivity.this::reloadPage);
                 }
             }
 
@@ -842,6 +952,8 @@ public final class WebAppActivity extends AppCompatActivity {
                                             android.webkit.WebResourceResponse errorResponse) {
                 if (!request.isForMainFrame()) return;
                 pageCommitted = false;
+                pageFailed = true;
+                pullRefresh.finishRefresh();
                 hideLoading();
                 int status = errorResponse.getStatusCode();
                 if (isDebugBuild()) {
@@ -852,7 +964,7 @@ public final class WebAppActivity extends AppCompatActivity {
                     showBanner(R.string.web_auth_lost, R.string.web_repair, true, WebAppActivity.this::repair);
                 } else if (status == 503 || status == 502) {
                     showBanner(R.string.web_offline, R.string.web_retry, false,
-                            () -> webView.loadUrl(entryUrl));
+                            WebAppActivity.this::reloadPage);
                 }
             }
 
@@ -860,6 +972,8 @@ public final class WebAppActivity extends AppCompatActivity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (!request.isForMainFrame()) return;
                 pageCommitted = false;
+                pageFailed = true;
+                pullRefresh.finishRefresh();
                 hideLoading();
                 if (isDebugBuild()) {
                     android.util.Log.d("Dsh2PhoneWeb", "error " + request.getUrl()
@@ -871,7 +985,7 @@ public final class WebAppActivity extends AppCompatActivity {
                     return;
                 }
                 showBanner(R.string.err_network, R.string.web_retry, true,
-                        () -> webView.loadUrl(entryUrl));
+                        WebAppActivity.this::reloadPage);
             }
 
             @Override

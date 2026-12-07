@@ -519,6 +519,31 @@ async function main() {
     if (after !== before) fail("re-entry reloaded /dsh/ instead of reusing the WebView");
   }
 
+  // 下拉重新加载：页面在顶部时从 WebView 中间往下拖，应该重新请求 /dsh/。
+  // 注意：健康的页面第二次进入仍然直接复用 WebView（上面那条），两者不能互相打架。
+  if (process.env.MOBILE_E2E_RELOAD === "1") {
+    const bounds = await webViewBounds(await dumpUi());
+    if (!bounds) fail("pull to refresh", new Error("WebView bounds not found"));
+    const x = Math.round((bounds.x1 + bounds.x2) / 2);
+    const y1 = bounds.y1 + Math.round(bounds.height * 0.4);
+    const y2 = bounds.y1 + Math.round(bounds.height * 0.9);
+    const before = dshPageRequests;
+    await adb(["shell", "input", "swipe", String(x), String(y1), String(x), String(y2), "320"]);
+    await sleep(1500);
+    await screenshot("e2e-pull-refresh.png");
+    let reloaded = false;
+    try {
+      reloaded = await waitFor(async () => dshPageRequests > before, {
+        timeoutMs: 8000, label: "pull-to-refresh reload",
+      });
+    } catch { /* 下面统一报错 */ }
+    if (!reloaded) {
+      fail("pull to refresh", new Error(
+        `no /dsh/ request after pull (before=${before}, after=${dshPageRequests})`));
+    }
+    log(`PULL TO REFRESH VERIFIED: /dsh/ requests ${before} -> ${dshPageRequests}`);
+  }
+
   await adb(["shell", "input", "keyevent", "4"]);
   await sleep(1200);
   await screenshot("e2e-05-home-paired.png");

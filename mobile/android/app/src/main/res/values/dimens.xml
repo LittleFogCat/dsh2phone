@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 下拉提示条高度：内容下移露出它，拉过它的 75% 松手就整页重载（见 PullRefreshMath）。 -->
+    <dimen name="refresh_header_height">72dp</dimen>
+</resources>
