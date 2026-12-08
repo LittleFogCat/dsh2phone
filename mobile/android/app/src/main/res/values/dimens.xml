@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 下拉提示条高度：内容下移露出它，拉过它的 75% 松手就整页重载（见 PullRefreshMath）。 -->
-    <dimen name="refresh_header_height">72dp</dimen>
+    <!-- 下拉提示条高度：内容下移露出它，拉过它的 85% 松手就整页重载（见 PullRefreshMath）。 -->
+    <dimen name="refresh_header_height">80dp</dimen>
+    <!-- 起手区域：只有从页面顶部这一条里往下拖才算下拉刷新，避免聊天列表里的拖拽误触。 -->
+    <dimen name="pull_start_zone">96dp</dimen>
 </resources>

@@ -24,6 +24,7 @@ public final class SettingsActivity extends AppCompatActivity {
     private MaterialSwitch allowBadCertSwitch;
     private MaterialSwitch lanDirectSwitch;
     private MaterialSwitch shrinkUploadsSwitch;
+    private MaterialSwitch pullRefreshSwitch;
     private TextView host;
     private TextView device;
     private TextView cacheSize;
@@ -46,6 +47,7 @@ public final class SettingsActivity extends AppCompatActivity {
         allowBadCertSwitch = findViewById(R.id.allowBadCertSwitch);
         lanDirectSwitch = findViewById(R.id.lanDirectSwitch);
         shrinkUploadsSwitch = findViewById(R.id.shrinkUploadsSwitch);
+        pullRefreshSwitch = findViewById(R.id.pullRefreshSwitch);
         TextView version = findViewById(R.id.settingsVersion);
         TextView build = findViewById(R.id.settingsBuild);
         TextView ua = findViewById(R.id.settingsUa);
@@ -96,6 +98,12 @@ public final class SettingsActivity extends AppCompatActivity {
         shrinkUploadsSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             AppPrefs.setShrinkUploads(this, isChecked);
             Toast.makeText(this, R.string.settings_shrink_uploads_changed, Toast.LENGTH_SHORT).show();
+        });
+
+        pullRefreshSwitch.setChecked(AppPrefs.pullRefreshEnabled(this));
+        pullRefreshSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            AppPrefs.setPullRefreshEnabled(this, isChecked);
+            Toast.makeText(this, R.string.settings_pull_refresh_changed, Toast.LENGTH_SHORT).show();
         });
 
         findViewById(R.id.settingsRepair).setOnClickListener(v -> {

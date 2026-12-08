@@ -100,6 +100,9 @@
     <string name="settings_lan_direct">Direct LAN connection</string>
     <string name="settings_lan_direct_desc">Prefer a direct connection to the computer when on the same LAN, bypassing the public relay. Turn it off to force the public relay even on the same LAN (useful for testing).</string>
     <string name="settings_lan_direct_changed">Saved; reopen DSH to apply</string>
+    <string name="settings_pull_refresh">Pull to reload</string>
+    <string name="settings_pull_refresh_desc">Pull down about 2 cm from the very top of the page to reload it — handy when the page is stuck or shows an error. Turn it off to stop the WebView taking over pull gestures; the error banner\'s Retry and re-entering still work.</string>
+    <string name="settings_pull_refresh_changed">Saved; takes effect when you return</string>
     <string name="settings_security_section">Security</string>
     <string name="settings_about_section">About</string>
     <string name="settings_no_pairing">Not paired yet. Go back and scan a QR code.</string>

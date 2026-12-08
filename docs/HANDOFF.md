@@ -782,3 +782,39 @@ DSH 自己的重连只会朝同一个已经不可达的地址重试，永远不�
 `gradlew.bat` 会因写锁文件被拒而失败。绕法是不动 wrapper：`GRADLE_USER_HOME=<工作区>/.gradle-home`
 + `GRADLE_RO_DEP_CACHE=D:\datastore\.gradle\caches`（read-only 依赖缓存，Gradle 8 特性）+
 直接调 `D:\datastore\.gradle\wrapper\dists\gradle-8.10.2-bin\*\gradle-8.10.2\bin\gradle.bat --offline`。
+
+### 2026-12-08 Android 1.3.10：下拉重新加载太容易误触（收紧）
+
+**现象**：1.3.8 上线后用户反馈「下拉刷新太容易触发」——滚会话列表、在新会话里拖动、在输入框上
+蹭一下都可能整页重载。
+
+**根因**（三条叠加）：
+
+1. 阈值太低：识别阈值 8dp + `(72dp × 0.75) / 0.7`，手指移动约 **85dp（1.3 cm）** 就触发；
+2. **起手位置不限**：只要探测判定「在顶部」，屏幕任何位置往下拉都接管。而探测只看手指下的
+   滚动容器——输入框、顶栏不在滚动容器里，**短会话内容根本不可滚动**，两种情况都回落到
+   `document.scrollingElement.scrollTop=0`，直接判成「在顶部」；
+3. 一次拖拽只探测一次：滚到顶、松手、再拉（第二次手势）必然触发。
+
+**修复**（App 1.3.10 / versionCode 23）：
+
+- **起手区域**（最关键）：`PullRefreshMath.startZone()` 只允许从页面顶部 96dp 内起手，矮屏按
+  页面高度 15% 收窄；不在区域内的手势连探测都不发起。会话列表中部/输入框/屏幕中部的拖拽因此
+  完全不会接管。
+- **拉得更长**：`RESISTANCE 0.7 → 0.55`、`ARM_RATIO 0.75 → 0.85`、提示条 `72dp → 80dp`，
+  触发所需手指位移从约 1.3 cm 提到约 **2 cm**。
+- **可编辑元素拒绝**：探测 JS 在向祖先遍历时先判 `input / textarea / select / isContentEditable`，
+  命中即返回 `input` → 不接管。输入框、搜索框里的拖拽不再刷新页面。
+- **长按不接管**：按下超过 500ms 才移动（多半在选字）→ 本次手势彻底作废（`inStartZone=false`）。
+- **3 秒冷却**：`startRefresh()` 记 `lastRefreshAt`，冷却期内不接管，避免连拉两次。
+- **设置开关**：`AppPrefs.pullRefreshEnabled`（默认开）+ 设置页「下拉重新加载」；关掉后 WebView
+  完全不接管下拉手势，错误页仍有横幅「重试」和「再次进入自动重试」兜底。`onResume` 里重新读取，
+  设置页返回立即生效。
+- 探测时机从「第一次 MOVE 超过 slop」提前到 `ACTION_DOWN`（只在起手区域内发起），接管更跟手，
+  也不再需要 `probePending` 的重试分支。
+
+**验证**：`:app:testDebugUnitTest` 66 项全绿（`PullRefreshMathTest` 扩到 7 项：新增起手区域按
+高度收窄、边界判定）；`:app:assembleRelease`（含 `lintVitalRelease`）通过。**本机没有 adb 设备，
+真机步骤待复验**：装 1.3.10 → ① 在会话中部往下拖：不刷新；② 滚到列表顶后再拉一小段：不刷新；
+③ 从页面最顶部往下拉约 2 cm：出现「松开重新加载」，松手整页重载；④ 长按选字后拖动：不刷新；
+⑤ 设置里关掉开关后，顶部下拉也不再有反应。

@@ -372,6 +372,9 @@ public final class WebAppActivity extends AppCompatActivity {
      * 否则这次手势还给页面正常滚动。坐标按页面自己的 devicePixelRatio 换算（不按系统
      * density，避免 WebView 缩放/不同 DPR 下探测点落到别处）。
      *
+     * 可编辑元素（input/textarea/select/contenteditable）上起手一律拒绝：那是在输入框/
+     * 搜索框里拖拽，不是要刷新页面。
+     *
      * 页面不回话（渲染进程卡死）时一律保守处理：只有处在失败/未完成状态才放行——
      * 那种时候下拉刷新是用户唯一的出路；正常页面宁可少一个手势，也不能把滚动抢成刷新。
      */
@@ -387,6 +390,9 @@ public final class WebAppActivity extends AppCompatActivity {
                 + "var el=document.elementFromPoint(" + x + "/dpr," + y + "/dpr);"
                 + "if(!el)return 'unknown';"
                 + "while(el&&el!==document.body&&el!==document.documentElement){"
+                + "var tag=(el.tagName||'').toLowerCase();"
+                + "if(tag==='input'||tag==='textarea'||tag==='select'||el.isContentEditable)"
+                + "return 'input';"
                 + "var oy=getComputedStyle(el).overflowY;"
                 + "if((oy==='auto'||oy==='scroll'||oy==='overlay')"
                 + "&&el.scrollHeight>el.clientHeight+2){"
@@ -409,7 +415,7 @@ public final class WebAppActivity extends AppCompatActivity {
             String state = value == null ? "" : value.replace("\"", "").trim();
             if ("top".equals(state)) {
                 callback.onResult(true);
-            } else if ("scrolled".equals(state)) {
+            } else if ("scrolled".equals(state) || "input".equals(state)) {
                 callback.onResult(false);
             } else {
                 callback.onResult(isPageBroken());
@@ -478,6 +484,7 @@ public final class WebAppActivity extends AppCompatActivity {
         // 下拉重新加载：错误页/卡死的页面也能用（不依赖页面自己的 JS 是否还能跑）。
         pullRefresh.setOnRefreshListener(this::reloadPage);
         pullRefresh.setProbe(this::probeCanPull);
+        pullRefresh.setPullEnabled(AppPrefs.pullRefreshEnabled(this));
 
         applyInsets();
         applyFallbackBars();
@@ -802,6 +809,8 @@ public final class WebAppActivity extends AppCompatActivity {
             webView.resumeTimers();
             webView.invalidate();
             injectPageHooks(webView);
+            // 设置页可能刚改过「下拉重新加载」，回来立刻生效。
+            if (pullRefresh != null) pullRefresh.setPullEnabled(AppPrefs.pullRefreshEnabled(this));
             // 从后台回来时直连地址可能已经不可达（离开家 / Wi-Fi 换了）：重新开始看守。
             if (directOrigin != null) startLanWatch();
             // 某些 SystemUI 在 activity resume 时会重置状态栏，重新按当前页面色上色。
