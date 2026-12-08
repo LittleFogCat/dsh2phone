@@ -163,6 +163,8 @@ public final class WebAppActivity extends AppCompatActivity {
     private MaterialCardView banner;
     private TextView bannerText;
     private MaterialButton bannerAction;
+    /** 横幅的「哪次导航弹的」记账：页面加载成功后自动收起上一次导航留下的旧横幅。 */
+    private final BannerLifetime bannerLifetime = new BannerLifetime();
     private View loadingView;
     private TextView loadingTitle;
     private TextView loadingHint;
@@ -580,6 +582,9 @@ public final class WebAppActivity extends AppCompatActivity {
                 if (result != null) {
                     directOrigin = result.origin;
                     directFp = result.fp;
+                    // 重新命中直连（首次进入 / 设置里重新打开 / 回落横幅的「重试」）就是新一轮，
+                    // 「每会话只回落一次」的闸门跟着复位，否则这一轮再断网就再也不会回落了。
+                    lanFallback = false;
                     activeOrigin = result.origin;
                     // 直连边缘的根就是 DSH 根（没有 /dsh/ 前缀），入口固定为 "/"。
                     entryUrl = result.origin + "/";
@@ -611,7 +616,9 @@ public final class WebAppActivity extends AppCompatActivity {
         activeOrigin = pairing.origin;
         entryUrl = pairing.entryUrl();
         injectCookies();
-        showBanner(R.string.web_lan_fallback, R.string.web_retry, false, this::reloadPage);
+        // 「重试」再走一次直连决策，而不是只把中继页重刷一遍：用户可能已经回到家里 Wi-Fi，
+        // 值得再试一次直连（未命中仍进公网）。横幅在公网页加载成功后自动收起。
+        showBanner(R.string.web_lan_fallback, R.string.web_retry, false, this::resolveDirectEntry);
         webView.loadUrl(entryUrl);
     }
 
@@ -896,6 +903,8 @@ public final class WebAppActivity extends AppCompatActivity {
 
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                // 新的一次主框架导航：此前弹的横幅从此算「上一次导航留下的」，成功加载就收起。
+                bannerLifetime.onNavigate();
                 progress.setVisibility(View.VISIBLE);
                 progress.setProgress(0);
                 uiHandler.removeCallbacks(suppressKeyboard);
@@ -911,6 +920,8 @@ public final class WebAppActivity extends AppCompatActivity {
 
             @Override
             public void onPageCommitVisible(WebView view, String url) {
+                // 新页面已经画出来了：上一次导航留下的回落/离线提示到此为止，别继续挡内容。
+                dismissStaleBanner();
                 injectPageHooks(view);
                 pageCommitted = true;
                 pullRefresh.finishRefresh();
@@ -921,6 +932,9 @@ public final class WebAppActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 progress.setVisibility(View.GONE);
+                // 少数 WebView 不回调 onPageCommitVisible：加载完成后同样收掉旧横幅
+                // （本次加载失败时 dismissStaleBanner 自己会跳过）。
+                dismissStaleBanner();
                 injectPageHooks(view);
                 pageCommitted = true;
                 pullRefresh.finishRefresh();
@@ -1343,6 +1357,7 @@ public final class WebAppActivity extends AppCompatActivity {
 
     private void showBanner(int messageRes, int actionRes, boolean error, Runnable action) {
         banner.setVisibility(View.VISIBLE);
+        bannerLifetime.show();
         bannerText.setText(messageRes);
         bannerAction.setText(actionRes);
         int bg = error ? R.color.error_banner_background : R.color.warning_banner_background;
@@ -1358,6 +1373,17 @@ public final class WebAppActivity extends AppCompatActivity {
 
     private void hideBanner() {
         banner.setVisibility(View.GONE);
+        bannerLifetime.hide();
+    }
+
+    /**
+     * 收掉「上一次导航」留下的横幅：局域网回落通知、离线中转提示等。
+     *
+     * 本次加载失败时保留（{@link BannerLifetime#shouldDismiss(boolean)} 会跳过）：
+     * 错误横幅是用户唯一的重试入口，等下一次导航成功再清。
+     */
+    private void dismissStaleBanner() {
+        if (bannerLifetime.shouldDismiss(pageFailed)) hideBanner();
     }
 
     private void repair() {

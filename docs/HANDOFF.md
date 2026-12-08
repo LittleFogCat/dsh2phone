@@ -749,3 +749,36 @@ DSH 自己的重连只会朝同一个已经不可达的地址重试，永远不�
 工作区），真机步骤待复验**：装 1.3.8 → 断开电脑端隧道 → 进网页看到「电脑端连接中」→ 恢复隧道 →
 ① 页面顶部下拉，应出现「松开重新加载」并整页重载；② 退回主页再点「进入 DSH」，应自动重载一次
 （而不是停在错误页）。健康页面下拉同样生效，但二次进入仍是秒开。
+
+### 2026-12-08 Android 1.3.9：局域网回落横幅一直挂在页面上（已修）
+
+**现象**：手机从家里的 Wi-Fi 走到蜂窝（或 Wi-Fi 抖动）后，App 按 `LanWatchdog` 回落公网，
+页面顶部出现黄色横幅「局域网直连不可用，已改用服务器中继。」；公网页其实已经正常加载、
+也能正常聊天，横幅却一直挂着，只有点「重试」或按返回键才消失（截图里横幅盖住了对话页首行）。
+
+**根因**：`showBanner()` 只在三处被收起——横幅按钮的点击回调、返回键、`reloadPage()`。
+自动回落 `lanFallback()` 是「弹横幅 + `loadUrl(公网地址)`」，之后没有任何「页面加载成功」
+的收尾逻辑，横幅就一直留在 View 上。
+
+**修复**（App 1.3.9 / versionCode 22）：
+
+- 新增 `BannerLifetime`（纯逻辑，5 项单测）：横幅记下自己是在哪一次主框架导航里弹的
+  （`onPageStarted` 递增导航序号）。`onPageCommitVisible` / `onPageFinished` 里只要这次加载
+  **没失败**（`!pageFailed`）且横幅是**上一次导航**留下的（`shownAt < navSeq`）就收起。
+  同一次导航里弹的错误横幅不会被顺手收掉——网络错误 / 403 / 503 的横幅是用户唯一的重试入口，
+  留到下一次导航成功再清。
+- 回落横幅的「重试」从 `reloadPage()` 改成 `resolveDirectEntry()`：再走一次直连决策，用户
+  回到家里 Wi-Fi 时能直接回到局域网直连，未命中仍进公网。顺带修掉一个潜在死路——重新命中
+  直连时 `lanFallback` 没有复位，那一轮再断网就不会再回落（页面会卡在死掉的直连地址上）；
+  现在 `resolveDirectEntry()` 命中直连就复位它（设置页关掉再打开「局域网直连」也走这条路径）。
+
+**验证**：`:app:testDebugUnitTest` 64 项全绿（新增 `BannerLifetimeTest` 5 项：上一导航的横幅
+成功加载后收起 / 本次导航的不收 / 本次也失败时保留 / hide 后重新 show 重新计时 / 无横幅时无动作）；
+`:app:assembleRelease`（含 `lintVitalRelease`）通过。**本机没有 adb 设备，真机步骤待复验**：
+装 1.3.9 → 直连状态下关掉 Wi-Fi 切蜂窝 → 约 12–15 秒出现回落横幅并落到公网 → 公网页画出来后
+横幅应自动消失（不用点「重试」）；恢复同一 Wi-Fi 后（若横幅还在）点「重试」应回到局域网直连。
+
+**构建环境补充**：沙箱里 `GRADLE_USER_HOME` 指向工作区外的 `D:\datastore\.gradle`，直接跑
+`gradlew.bat` 会因写锁文件被拒而失败。绕法是不动 wrapper：`GRADLE_USER_HOME=<工作区>/.gradle-home`
++ `GRADLE_RO_DEP_CACHE=D:\datastore\.gradle\caches`（read-only 依赖缓存，Gradle 8 特性）+
+直接调 `D:\datastore\.gradle\wrapper\dists\gradle-8.10.2-bin\*\gradle-8.10.2\bin\gradle.bat --offline`。
