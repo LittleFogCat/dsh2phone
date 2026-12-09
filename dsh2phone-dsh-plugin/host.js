@@ -98,6 +98,10 @@ function softDependencyProblems() {
 const HEALTH_TTL_MS = 60_000;
 const HEALTH_PROBE_TIMEOUT_MS = 1200;
 const HEALTH_RELAY_TIMEOUT_MS = 5000;
+// Desktop 和隧道是两条独立的开机启动链：本机实测 Desktop 起来后约 40s 隧道才监听
+// 43220，一次性的启动自检会把「隧道还没起来」记成持久失败（界面上的 ⚠ 会一直挂着，
+// 直到手动刷新）。所以启动自检按这个节奏退避重试，全绿即停。
+const STARTUP_HEALTH_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
 
 // The version shown in the settings tab; bumped by tools/version.mjs on every
 // push (enforced by tools/version-check.mjs).
@@ -249,13 +253,18 @@ function tcpProbe(host, port, timeoutMs = HEALTH_PROBE_TIMEOUT_MS) {
 }
 
 /** 把一次健康检查写进 Host 日志；桌面端的日志里能直接看到。 */
+let lastHealthLine = null;
 function logHealth(report) {
   const attention = report.checks.filter((check) => check.status === "fail" || check.status === "warn");
-  if (attention.length === 0) {
-    console.log(`[dsh2phone] health ok（${report.checks.length} 项）`);
-    return;
-  }
-  console.warn(`[dsh2phone] health ${report.level}：${attention.map((check) => `${check.title} ${check.detail}`).join("；")}`);
+  // 启动自检会重试、客户端也会轮询：同一结论只记一行，恢复时再记一行，日志才看得清
+  // 「什么时候好的」而不是被同一句失败刷屏。
+  const line = attention.length === 0
+    ? `[dsh2phone] health ok（${report.checks.length} 项）`
+    : `[dsh2phone] health ${report.level}：${attention.map((check) => `${check.title} ${check.detail}`).join("；")}`;
+  if (line === lastHealthLine) return;
+  lastHealthLine = line;
+  if (attention.length === 0) console.log(line);
+  else console.warn(line);
 }
 
 /** dsh-relay admin session behind one pairing flow. */
@@ -286,6 +295,8 @@ class PairSession {
 
 /** The live service instance, so apply() can kick off the startup health pass. */
 let runningService = null;
+/** Pending startup self-check retries (cleared if apply() runs again). */
+let startupHealthTimers = [];
 
 class Dsh2PhoneService extends ServiceBase {
   // NOTE: cordis invokes service methods with a traced Proxy as `this`, so
@@ -844,10 +855,26 @@ export function apply(ctx, config) {
     }
     return;
   }
-  // 启动自检：每次 Host 起来跑一次，结果进日志；客户端打开时直接读缓存。
-  // 5s 足够让 webServer 完成监听，太早会把自己的端口误判成“没有应答”。
-  const timer = setTimeout(() => { void runningService?.healthCheck(true).catch(() => {}); }, 5000);
-  timer.unref?.();
+  // 启动自检：结果进日志，也覆盖 Host 缓存（客户端读缓存就能看到恢复）。
+  // 隧道的开机启动比 Desktop 慢，所以失败要退避重试，不能一锤定音。
+  for (const timer of startupHealthTimers) clearTimeout(timer);
+  startupHealthTimers = [];
+  const runStartupPass = (index) => {
+    if (index >= STARTUP_HEALTH_DELAYS_MS.length) return;
+    const timer = setTimeout(async () => {
+      let report = null;
+      try {
+        report = await runningService?.healthCheck(true);
+      } catch {
+        // collectHealth() 自己不抛错，这里只兜「服务已销毁」之类的意外。
+      }
+      if (report?.level === "ok") return;
+      runStartupPass(index + 1);
+    }, STARTUP_HEALTH_DELAYS_MS[index]);
+    timer.unref?.();
+    startupHealthTimers.push(timer);
+  };
+  runStartupPass(0);
 }
 
 // Exported for tests/smoke checks only.

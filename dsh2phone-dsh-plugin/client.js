@@ -955,6 +955,16 @@ window.__ModuleLoader__.load({
 
     function PairOverlay({ api, t }) {
       const open = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
+      // 每次打开都复核一遍：首帧的失败可能只是隧道晚起，不能让 ⚠ 一直挂着。
+      // 已经异常就强制全量（一次 relay 往返，用户正要看原因）；正常则读 Host 缓存。
+      React.useEffect(() => {
+        if (!open) return undefined;
+        let alive = true;
+        void api.healthCheck(health.attention().length > 0)
+          .then((report) => { if (alive) health.set(report); })
+          .catch(() => {});
+        return () => { alive = false; };
+      }, [open, api]);
       React.useEffect(() => {
         if (!open) return;
         const onKeyDown = (event) => {
@@ -1000,13 +1010,49 @@ window.__ModuleLoader__.load({
       ctx.effect(() => services.locale.register(NS, { zh, en }), 'dsh2phone.locale');
       const t = services.locale.bind(NS);
       const api = createApi(services.connection.rpc);
+
+      // 首帧的失败不能一锤定音：开机时 Desktop 往往比隧道先起来（本机实测差 40s），
+      // 那时 Host 的自检会报「局域网直连通道没在监听」。Host 侧已改成退避重试，这里
+      // 再兜一层：只要还有异常项就每 15s 重读一次缓存报告（Host 缓存 1min，不会打爆
+      // relay），全绿或到上限就停；打开弹窗时另做一次即时复核。
+      const HEALTH_POLL_MS = 15000;
+      const HEALTH_POLL_TICKS = 40; // ≈10 分钟，足够覆盖隧道的开机启动
+      let healthTimer = null;
+      const stopHealthWatch = () => {
+        if (healthTimer === null) return;
+        clearInterval(healthTimer);
+        healthTimer = null;
+      };
+      const readHealth = async (fresh) => {
+        try {
+          health.set(await api.healthCheck(fresh === true));
+        } catch {
+          // 保持上一份报告：网关/传输层抖动不该把已知的失败原因抹掉。
+        }
+      };
+      const watchHealth = () => {
+        if (healthTimer !== null) return;
+        let ticks = 0;
+        healthTimer = setInterval(() => {
+          ticks += 1;
+          if (health.attention().length === 0 || ticks > HEALTH_POLL_TICKS) {
+            stopHealthWatch();
+            return;
+          }
+          void readHealth(false);
+        }, HEALTH_POLL_MS);
+      };
+
       // Startup health pass: one pass per UI load (the Host caches the report for
       // a minute). The result marks the account-menu row when the desktop side is
       // broken, because the phone's own message never reaches this UI. A Host too
       // old to know healthCheck (client bundle updated before a restart) still
       // gets an explicit row instead of a spinner that never resolves.
       void api.healthCheck()
-        .then((report) => health.set(report))
+        .then((report) => {
+          health.set(report);
+          if (health.attention().length > 0) watchHealth();
+        })
         .catch((err) => {
           // 带上原始原因：网关的 signature-invalid / 传输层失败只能在这里看到，
           // 否则界面永远只有一句“未就绪”，排查得去翻日志。
@@ -1021,7 +1067,10 @@ window.__ModuleLoader__.load({
               detail: `宿主插件未就绪（可能不兼容当前 DSH 版本，或刚改完还没重启 DSH）：${messageOf(err)}`,
             }],
           });
+          // Host 还没起来 / 刚改完没重启：过一会儿再问一次，别让 ⚠ 永久挂着。
+          watchHealth();
         });
+      ctx.effect(() => stopHealthWatch, 'dsh2phone.health-watch');
       ctx.effect(() => services.slots.inject('shell.overlay', () => services.slots.register({
         name: 'shell.overlay',
         id: 'dsh2phone',
