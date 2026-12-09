@@ -154,6 +154,56 @@ window.__ModuleLoader__.load({
       },
     };
 
+    // ------------------------------------------------------------ health watch
+    // 首帧快照不够用：隧道可能半夜掉线，界面上却还是几小时前的"正常"。所以巡检
+    // 一直跑——全绿时每 30 分钟一次；异常时 15s 起指数退避、封顶 30 分钟（隧道
+    // 开机晚起时能很快自愈，真断了也不会每 15s 打一次 relay）；恢复后回到 30 分钟。
+    const HEALTH_IDLE_MS = 30 * 60_000;
+    const HEALTH_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000, 600_000, HEALTH_IDLE_MS];
+    const healthWatch = {
+      api: null,
+      timer: null,
+      backoff: 0,
+      attach(api) {
+        healthWatch.api = api;
+      },
+      stop() {
+        if (healthWatch.timer === null) return;
+        clearTimeout(healthWatch.timer);
+        healthWatch.timer = null;
+      },
+      schedule(delayMs) {
+        healthWatch.stop();
+        healthWatch.timer = setTimeout(() => {
+          healthWatch.timer = null;
+          void healthWatch.tick();
+        }, delayMs);
+      },
+      async tick() {
+        if (healthWatch.api === null) return;
+        let healthy = false;
+        try {
+          // 读 Host 缓存即可：它自己的 TTL 是 1 分钟，30 分钟后的这一读必然是新一轮检查。
+          health.set(await healthWatch.api.healthCheck(false));
+          healthy = health.attention().length === 0;
+        } catch {
+          // 保持上一份报告：传输层抖动不该把已知的失败原因抹掉；按异常处理，继续退避重试。
+        }
+        if (healthy) {
+          healthWatch.backoff = 0;
+          healthWatch.schedule(HEALTH_IDLE_MS);
+          return;
+        }
+        healthWatch.backoff = Math.min(healthWatch.backoff + 1, HEALTH_BACKOFF_MS.length - 1);
+        healthWatch.schedule(HEALTH_BACKOFF_MS[healthWatch.backoff]);
+      },
+      /** 按当前结论重排节奏（打开弹窗复核过之后用，避免紧接着又跑一次）。 */
+      reset() {
+        healthWatch.backoff = 0;
+        healthWatch.schedule(health.attention().length === 0 ? HEALTH_IDLE_MS : HEALTH_BACKOFF_MS[0]);
+      },
+    };
+
     // ------------------------------------------------------------------- host API
     function createApi(rpc) {
       const call = async (method, args = {}) => {
@@ -961,7 +1011,12 @@ window.__ModuleLoader__.load({
         if (!open) return undefined;
         let alive = true;
         void api.healthCheck(health.attention().length > 0)
-          .then((report) => { if (alive) health.set(report); })
+          .then((report) => {
+            if (!alive) return;
+            health.set(report);
+            // 复核过就按最新结论重排巡检节奏，别紧接着又跑一次。
+            healthWatch.reset();
+          })
           .catch(() => {});
         return () => { alive = false; };
       }, [open, api]);
@@ -1010,38 +1065,7 @@ window.__ModuleLoader__.load({
       ctx.effect(() => services.locale.register(NS, { zh, en }), 'dsh2phone.locale');
       const t = services.locale.bind(NS);
       const api = createApi(services.connection.rpc);
-
-      // 首帧的失败不能一锤定音：开机时 Desktop 往往比隧道先起来（本机实测差 40s），
-      // 那时 Host 的自检会报「局域网直连通道没在监听」。Host 侧已改成退避重试，这里
-      // 再兜一层：只要还有异常项就每 15s 重读一次缓存报告（Host 缓存 1min，不会打爆
-      // relay），全绿或到上限就停；打开弹窗时另做一次即时复核。
-      const HEALTH_POLL_MS = 15000;
-      const HEALTH_POLL_TICKS = 40; // ≈10 分钟，足够覆盖隧道的开机启动
-      let healthTimer = null;
-      const stopHealthWatch = () => {
-        if (healthTimer === null) return;
-        clearInterval(healthTimer);
-        healthTimer = null;
-      };
-      const readHealth = async (fresh) => {
-        try {
-          health.set(await api.healthCheck(fresh === true));
-        } catch {
-          // 保持上一份报告：网关/传输层抖动不该把已知的失败原因抹掉。
-        }
-      };
-      const watchHealth = () => {
-        if (healthTimer !== null) return;
-        let ticks = 0;
-        healthTimer = setInterval(() => {
-          ticks += 1;
-          if (health.attention().length === 0 || ticks > HEALTH_POLL_TICKS) {
-            stopHealthWatch();
-            return;
-          }
-          void readHealth(false);
-        }, HEALTH_POLL_MS);
-      };
+      healthWatch.attach(api);
 
       // Startup health pass: one pass per UI load (the Host caches the report for
       // a minute). The result marks the account-menu row when the desktop side is
@@ -1051,7 +1075,8 @@ window.__ModuleLoader__.load({
       void api.healthCheck()
         .then((report) => {
           health.set(report);
-          if (health.attention().length > 0) watchHealth();
+          // 无论结论如何都排后续巡检：异常时快速退避，全绿时 30 分钟一次。
+          healthWatch.reset();
         })
         .catch((err) => {
           // 带上原始原因：网关的 signature-invalid / 传输层失败只能在这里看到，
@@ -1067,10 +1092,10 @@ window.__ModuleLoader__.load({
               detail: `宿主插件未就绪（可能不兼容当前 DSH 版本，或刚改完还没重启 DSH）：${messageOf(err)}`,
             }],
           });
-          // Host 还没起来 / 刚改完没重启：过一会儿再问一次，别让 ⚠ 永久挂着。
-          watchHealth();
+          // Host 还没起来 / 刚改完没重启：按退避继续问，别让 ⚠ 永久挂着。
+          healthWatch.reset();
         });
-      ctx.effect(() => stopHealthWatch, 'dsh2phone.health-watch');
+      ctx.effect(() => healthWatch.stop, 'dsh2phone.health-watch');
       ctx.effect(() => services.slots.inject('shell.overlay', () => services.slots.register({
         name: 'shell.overlay',
         id: 'dsh2phone',

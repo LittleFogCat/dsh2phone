@@ -100,8 +100,10 @@ const HEALTH_PROBE_TIMEOUT_MS = 1200;
 const HEALTH_RELAY_TIMEOUT_MS = 5000;
 // Desktop 和隧道是两条独立的开机启动链：本机实测 Desktop 起来后约 40s 隧道才监听
 // 43220，一次性的启动自检会把「隧道还没起来」记成持久失败（界面上的 ⚠ 会一直挂着，
-// 直到手动刷新）。所以启动自检按这个节奏退避重试，全绿即停。
-const STARTUP_HEALTH_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+// 直到手动刷新）。所以启动阶段按这张表退避重试；全绿之后也不停，每 30 分钟巡检一次
+// （隧道半夜掉线时，日志和下次打开的界面都该看得到），再出问题就退避回到快节奏。
+const HEALTH_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000];
+const HEALTH_IDLE_INTERVAL_MS = 30 * 60_000;
 
 // The version shown in the settings tab; bumped by tools/version.mjs on every
 // push (enforced by tools/version-check.mjs).
@@ -295,8 +297,8 @@ class PairSession {
 
 /** The live service instance, so apply() can kick off the startup health pass. */
 let runningService = null;
-/** Pending startup self-check retries (cleared if apply() runs again). */
-let startupHealthTimers = [];
+/** 常驻健康巡检的定时器（apply 重跑时先清掉旧的）。 */
+let healthTimer = null;
 
 class Dsh2PhoneService extends ServiceBase {
   // NOTE: cordis invokes service methods with a traced Proxy as `this`, so
@@ -855,26 +857,29 @@ export function apply(ctx, config) {
     }
     return;
   }
-  // 启动自检：结果进日志，也覆盖 Host 缓存（客户端读缓存就能看到恢复）。
-  // 隧道的开机启动比 Desktop 慢，所以失败要退避重试，不能一锤定音。
-  for (const timer of startupHealthTimers) clearTimeout(timer);
-  startupHealthTimers = [];
-  const runStartupPass = (index) => {
-    if (index >= STARTUP_HEALTH_DELAYS_MS.length) return;
-    const timer = setTimeout(async () => {
+  // 常驻健康巡检：结果进日志，也覆盖 Host 缓存（客户端读缓存就能看到恢复）。
+  // 每轮不管什么结论都排下一轮，只改间隔：全绿 30 分钟，异常按表退避。
+  if (healthTimer !== null) clearTimeout(healthTimer);
+  let backoffIndex = 0;
+  const schedulePass = (delayMs) => {
+    healthTimer = setTimeout(async () => {
       let report = null;
       try {
         report = await runningService?.healthCheck(true);
       } catch {
         // collectHealth() 自己不抛错，这里只兜「服务已销毁」之类的意外。
       }
-      if (report?.level === "ok") return;
-      runStartupPass(index + 1);
-    }, STARTUP_HEALTH_DELAYS_MS[index]);
-    timer.unref?.();
-    startupHealthTimers.push(timer);
+      if (report?.level === "ok") {
+        backoffIndex = 0;
+        schedulePass(HEALTH_IDLE_INTERVAL_MS);
+        return;
+      }
+      backoffIndex = Math.min(backoffIndex + 1, HEALTH_BACKOFF_MS.length - 1);
+      schedulePass(HEALTH_BACKOFF_MS[backoffIndex]);
+    }, delayMs);
+    healthTimer.unref?.();
   };
-  runStartupPass(0);
+  schedulePass(HEALTH_BACKOFF_MS[0]);
 }
 
 // Exported for tests/smoke checks only.
