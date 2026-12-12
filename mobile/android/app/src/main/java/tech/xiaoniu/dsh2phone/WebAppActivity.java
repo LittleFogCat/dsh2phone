@@ -182,11 +182,6 @@ public final class WebAppActivity extends AppCompatActivity {
     private long blankCheckToken;
     private long lastBlankReloadAt;
     private static final long LOADING_TIMEOUT_MS = 10_000;
-    private final Runnable loadingTimeout = () -> {
-        if (loadingView == null || loadingView.getVisibility() != View.VISIBLE) return;
-        loadingHint.setText(R.string.web_loading_slow);
-        loadingRetry.setVisibility(View.VISIBLE);
-    };
 
     /** 正在等页面回话（关浮层），避免连按返回键连续关掉多层。 */
     private boolean backPending;
@@ -236,7 +231,48 @@ public final class WebAppActivity extends AppCompatActivity {
     /** 局域网直连入口（null = 未启用 / 已回落公网）。 */
     private String directOrigin;
     private String directFp;
-    private boolean lanFallback;
+    /**
+     * 最近一次真正发起的导航地址。导航失败时 {@code WebView.getUrl()} 仍返回旧文档地址，
+     * 用它判断“现在停在哪条链路上”会判错——回落失败后会把重试一直导向死掉的直连地址。
+     */
+    private String lastNavigatedUrl;
+    /** 最近一次导航是不是走局域网直连；失败时据此决定「回落公网」还是「公网也挂了」。 */
+    private boolean lastEntryDirect;
+    /** 入口决策代号：每次决策递增，异步探活回来时代号对不上就直接丢弃。 */
+    private int entryGeneration;
+    /** 失败后的自动重试排程与退避（纯逻辑，见 EntryPolicy）。 */
+    private final EntryPolicy entryPolicy = new EntryPolicy();
+    /** 再次进入时探活渲染进程的超时；不回话就重建 Activity（新的 WebView = 新的渲染进程）。 */
+    private static final long RENDERER_PROBE_TIMEOUT_MS = 2500;
+    /** 两次重建的最小间隔：渲染进程刚挂时别连续重建，避免闪屏循环。 */
+    private static final long RENDERER_RECOVERY_GAP_MS = 30_000;
+    private int rendererProbeToken;
+    private long lastRendererRecoveryAt;
+    /**
+     * 刚回落到公网后的「粘住公网」截止时间：这段时间内自动决策只看公网，避免
+     * 「直连边缘能连通但 DSH 自己没起来」时在直连/公网之间来回弹。
+     */
+    private long publicUntil;
+
+    /** 加载门槛：直连页 10 秒还没 commit 就按入口失败处理，而不是给一个只会重载死地址的按钮。 */
+    private final Runnable loadingTimeout = () -> {
+        if (loadingView == null || loadingView.getVisibility() != View.VISIBLE) return;
+        if (lastEntryDirect && !pageCommitted) {
+            onEntryFailed(R.string.web_lan_fallback);
+            return;
+        }
+        loadingHint.setText(R.string.web_loading_slow);
+        loadingRetry.setVisibility(View.VISIBLE);
+    };
+
+    /** 公网入口也失败后的自动重试（退避见 EntryPolicy）：页面真失败、Activity 还在前台才跑。 */
+    private final Runnable entryRetryTick = () -> {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        if (!pageFailed) return;
+        entryPolicy.onRetryAttempt(android.os.SystemClock.elapsedRealtime());
+        enterDsh("auto-retry");
+    };
+
     /** 直连看门狗：直连页加载后每隔几秒探一次边缘，连不上就回落公网（见 LanWatchdog）。 */
     private static final long LAN_WATCH_INTERVAL_MS = 4000;
     private static final int LAN_WATCH_TIMEOUT_MS = 2500;
@@ -340,14 +376,18 @@ public final class WebAppActivity extends AppCompatActivity {
     /**
      * 重新加载网页：下拉刷新、错误横幅的「重试」、加载超时的「重试」都走这里。
      *
-     * 优先重载当前地址（错误页/卡住的页面都停在同一个 URL 上），拿不到可用地址时退回入口
-     * 地址。这样「电脑端恢复了，但手机还停在错乱页」不用强杀 App 也能自己恢复。
+     * 页面是**失败态**时必须重新做一次入口决策（{@link #enterDsh}），而不是重载当前地址：
+     * 失败页可能停在已经死掉的直连地址上，reload 只会把这个死地址再撞一遍，永远回不到公网。
+     * 页面健康时仍然走轻量的 reload，下拉刷新不该多一次直连探活的开销。
      */
     private void reloadPage() {
         if (webView == null) return;
         pullRefresh.finishRefresh();
         hideBanner();
-        pageFailed = false;
+        if (pageFailed) {
+            enterDsh("reload-failed");
+            return;
+        }
         pageCommitted = false;
         showLoading();
         String current = webView.getUrl();
@@ -545,27 +585,38 @@ public final class WebAppActivity extends AppCompatActivity {
         injectCookies();
         entryUrl = pairing.entryUrl();
         lanDirectEnabledAtLoad = AppPrefs.lanDirectEnabled(this);
-        // 先做一次直连决策再进 /dsh/：电脑端在同一局域网时直连（省掉公网绕行），
-        // 否则照旧走公网。二次进入复用 Activity，不重复决策。
-        resolveDirectEntry();
+        // 每次进入都重新做一次入口决策：直连探活命中就直连，否则公网。
+        // 复用 Activity 时不再「只 reload 当前地址」——那会把实例永久钉在某个入口上。
+        enterDsh("create");
     }
 
     /**
-     * 直连决策（后台）：缓存地址快探与 relay 查询并行，命中即用直连 origin 进入。
+     * 入口决策（后台）：缓存地址快探与 relay 查询并行，命中即用直连 origin 进入。
      * 电脑端不在同一局域网时只有一次公网查询的开销（通常一次 RTT，响应 {"lan":null}）。
+     *
+     * 所有「重新进入」路径都收敛到这里：创建、失败重试、横幅重试、设置切换、自动退避重试。
+     * 以前只有创建和横幅「重试」会重新决策，其余路径只会 reload 当前地址，于是页面一旦
+     * 失败就再也换不了链路（失败页可能正停在死掉的直连地址上），只能强杀 App。
      */
-    private void resolveDirectEntry() {
+    private void enterDsh(String reason) {
+        if (webView == null || pairing == null) return;
+        final int generation = ++entryGeneration;
+        pageFailed = false;
+        pageCommitted = false;
         progress.setVisibility(View.VISIBLE);
         showLoading();
-        if (!lanDirectEnabledAtLoad) {
-            // 设置里关闭「局域网直连」：即使同网也强制走公网，用于测试公网链路。
-            activeOrigin = pairing.origin;
-            entryUrl = pairing.entryUrl();
-            injectCookies();
+        // 用户主动点「重试」/ 手动改设置时不受「粘住公网」限制：那时他多半是刚走回家、
+        // 想立刻回到局域网直连。自动重试才需要这段时间，避免直连/公网来回弹。
+        boolean manual = "banner-retry".equals(reason) || "setting-on".equals(reason);
+        boolean directAllowed = EntryPolicy.directAllowed(
+                android.os.SystemClock.elapsedRealtime(), publicUntil,
+                lanDirectEnabledAtLoad && AppPrefs.lanDirectEnabled(this), manual);
+        if (!directAllowed) {
             if (isDebugBuild()) {
-                android.util.Log.d("Dsh2PhoneWeb", "lan direct disabled by setting");
+                android.util.Log.d("Dsh2PhoneWeb", "entry " + reason + ": public only");
             }
-            webView.loadUrl(entryUrl);
+            usePublicEntry();
+            loadEntry(entryUrl, reason);
             return;
         }
         final Pairing current = pairing;
@@ -582,51 +633,117 @@ public final class WebAppActivity extends AppCompatActivity {
             final LanDirect.Direct result = direct;
             final Throwable capturedError = resolveError;
             runOnUiThread(() -> {
+                // 这一轮决策已经被更新的一轮取代（用户又点了重试 / 已回落 / 进了设置）：丢弃。
+                if (generation != entryGeneration) return;
                 if (isFinishing() || isDestroyed() || webView == null) return;
                 if (capturedError != null && isDebugBuild()) {
                     android.util.Log.d("Dsh2PhoneWeb", "lan resolve failed: " + capturedError);
                 }
-                if (result != null) {
-                    directOrigin = result.origin;
-                    directFp = result.fp;
-                    // 重新命中直连（首次进入 / 设置里重新打开 / 回落横幅的「重试」）就是新一轮，
-                    // 「每会话只回落一次」的闸门跟着复位，否则这一轮再断网就再也不会回落了。
-                    lanFallback = false;
-                    activeOrigin = result.origin;
-                    // 直连边缘的根就是 DSH 根（没有 /dsh/ 前缀），入口固定为 "/"。
-                    entryUrl = result.origin + "/";
-                    store.saveLanDirect(result.origin, result.fp);
-                    injectCookies();
-                    if (isDebugBuild()) {
-                        android.util.Log.d("Dsh2PhoneWeb", "lan direct enabled: " + result.origin);
-                    }
-                } else {
-                    activeOrigin = pairing.origin;
-                    entryUrl = pairing.entryUrl();
-                }
+                if (result != null) useDirectEntry(result);
+                else usePublicEntry();
                 android.util.Log.d("Dsh2PhonePerf", "loadUrl +"
                         + (android.os.SystemClock.elapsedRealtime() - createdAt)
                         + "ms direct=" + (result != null));
-                webView.loadUrl(entryUrl);
-                if (result != null) startLanWatch();
+                loadEntry(entryUrl, reason);
             });
         });
     }
 
-    /** 直连不可用（断网 / 指纹不匹配）时回退公网中继；每个会话只回退一次。 */
-    private void lanFallback() {
-        if (directOrigin == null || lanFallback) return;
-        stopLanWatch();
-        lanFallback = true;
+    /** 切到局域网直连入口：cookie 与证书指纹都按直连 origin 重装。 */
+    private void useDirectEntry(LanDirect.Direct direct) {
+        directOrigin = direct.origin;
+        directFp = direct.fp;
+        activeOrigin = direct.origin;
+        // 直连边缘的根就是 DSH 根（没有 /dsh/ 前缀），入口固定为 "/"。
+        entryUrl = direct.origin + "/";
+        store.saveLanDirect(direct.origin, direct.fp);
+        injectCookies();
+        if (isDebugBuild()) {
+            android.util.Log.d("Dsh2PhoneWeb", "lan direct enabled: " + direct.origin);
+        }
+    }
+
+    /** 切回公网中继入口。 */
+    private void usePublicEntry() {
         directOrigin = null;
         directFp = null;
         activeOrigin = pairing.origin;
         entryUrl = pairing.entryUrl();
         injectCookies();
-        // 「重试」再走一次直连决策，而不是只把中继页重刷一遍：用户可能已经回到家里 Wi-Fi，
-        // 值得再试一次直连（未命中仍进公网）。横幅在公网页加载成功后自动收起。
-        showBanner(R.string.web_lan_fallback, R.string.web_retry, false, this::resolveDirectEntry);
-        webView.loadUrl(entryUrl);
+    }
+
+    /**
+     * 真正发起一次主框架导航，并记下这次走的是哪条链路。
+     *
+     * 失败判定不能看 {@code getUrl()}：导航失败时它返回的仍是旧文档地址，于是「回落后公网
+     * 没起来」会被误判成「还在直连/已经不在直连」，重试也就一直打在那个死地址上。所以入口
+     * 类型在发起导航这一刻就记进 {@link #lastEntryDirect}，由所有失败回调共享。
+     */
+    private void loadEntry(String url, String reason) {
+        if (webView == null || url == null) return;
+        lastNavigatedUrl = url;
+        lastEntryDirect = directOrigin != null;
+        if (lastEntryDirect) startLanWatch();
+        else stopLanWatch();
+        if (isDebugBuild()) {
+            android.util.Log.d("Dsh2PhoneWeb", "entry " + reason + " direct=" + lastEntryDirect + " " + url);
+        }
+        webView.loadUrl(url);
+    }
+
+    /**
+     * 主框架没起来的统一出口：网络错误 / 4xx-5xx / 10 秒未 commit / 看门狗判死 / 指纹不符。
+     *
+     * 直连入口失败 → 立刻回落公网（必须的降级，不受退避限制）；
+     * 公网入口也失败 → 弹可点的错误横幅 + 按 15/30/60 秒退避自动重新决策。
+     *
+     * 以前只有 onReceivedError 会回落，而且「每会话只回落一次」：回落失败后 directOrigin
+     * 已被清空，此后任何失败都只弹横幅，页面卡在死地址上再也回不去，只能强杀 App。
+     */
+    private void onEntryFailed(int messageRes) {
+        pageFailed = true;
+        stopLanWatch();
+        hideLoading();
+        if (isDebugBuild()) {
+            android.util.Log.d("Dsh2PhoneWeb", "entry failed direct=" + lastEntryDirect
+                    + " url=" + lastNavigatedUrl);
+        }
+        if (lastEntryDirect) {
+            fallBackToPublic();
+            return;
+        }
+        scheduleEntryRetry();
+        showBanner(messageRes, R.string.web_retry, true, () -> enterDsh("banner-retry"));
+    }
+
+    /** 直连入口失败：重做一次公网入口决策并导航；横幅在公网页加载成功后自动收起。 */
+    private void fallBackToPublic() {
+        if (webView == null || pairing == null) return;
+        if (isFinishing() || isDestroyed()) return;
+        ++entryGeneration; // 作废仍在跑的直连决策，避免它回来又把入口改回直连
+        stopLanWatch();
+        // 一分钟内不再主动回直连：直连边缘通、但 DSH 自己没起来时，探活会一直命中，
+        // 落点却仍然是 502，来回弹只会让页面更久打不开。
+        publicUntil = EntryPolicy.stickPublic(android.os.SystemClock.elapsedRealtime());
+        usePublicEntry();
+        showBanner(R.string.web_lan_fallback, R.string.web_retry, false, () -> enterDsh("banner-retry"));
+        pageCommitted = false;
+        showLoading();
+        loadEntry(entryUrl, "lan-fallback");
+    }
+
+    /** 排一次退避自动重试；退避间隔由 {@link EntryPolicy} 决定。 */
+    private void scheduleEntryRetry() {
+        uiHandler.removeCallbacks(entryRetryTick);
+        long delay = entryPolicy.onFailure(android.os.SystemClock.elapsedRealtime());
+        uiHandler.postDelayed(entryRetryTick, Math.max(0, delay));
+    }
+
+    /** 一次入口真正加载成功：清掉退避状态，下次失败重新从 15 秒起算。 */
+    private void onEntrySucceeded() {
+        if (pageFailed) return;
+        uiHandler.removeCallbacks(entryRetryTick);
+        entryPolicy.onSuccess();
     }
 
     /** 直连页加载完成后开始看守：中途离开 Wi-Fi 时页面只会对死地址重试，靠这里回落公网。 */
@@ -662,7 +779,7 @@ public final class WebAppActivity extends AppCompatActivity {
                     if (isDebugBuild()) {
                         android.util.Log.d("Dsh2PhoneWeb", "lan watchdog: direct origin unreachable, fallback");
                     }
-                    lanFallback();
+                    onEntryFailed(R.string.web_lan_fallback);
                     return;
                 }
                 uiHandler.postDelayed(lanWatchTick, LAN_WATCH_INTERVAL_MS);
@@ -816,9 +933,9 @@ public final class WebAppActivity extends AppCompatActivity {
             // 某些 SystemUI 在 activity resume 时会重置状态栏，重新按当前页面色上色。
             if (lastBarColor != Color.TRANSPARENT) applyBarColors(lastBarColor);
             if (reentered && (pageFailed || banner.getVisibility() == View.VISIBLE)) {
-                // 上次出去时页面是错误/离线状态：再次进入直接重试一次，
+                // 上次出去时页面是错误/离线状态：再次进入要重做一次入口决策，
                 // 而不是把坏页面原样提回前台（以前只能强杀 App）。
-                reloadPage();
+                reenterDsh();
             } else if (pageCommitted) {
                 // 后台回来偶发空白 surface：探一次 DOM，空了就重载。
                 checkBlankPage();
@@ -826,22 +943,57 @@ public final class WebAppActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * 再次进入且上次停在失败态：先确认渲染进程还会说话，再重新做一次入口决策。
+     *
+     * 渲染进程被杀/卡死时 loadUrl、reload 都不会发出任何网络请求，也不会回调错误——
+     * 页面永远停在坏状态，日志里「零请求」，以前唯一的出路是强杀 App。这里用一次求值探活：
+     * 2.5 秒不回话就重建 Activity（等价于杀进程重开，但配对与设置都保留）。
+     */
+    private void reenterDsh() {
+        if (webView == null) return;
+        final long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastRendererRecoveryAt < RENDERER_RECOVERY_GAP_MS) {
+            // 刚重建过：别在渲染进程还没暖起来时再探一遍，直接重新决策。
+            enterDsh("reenter");
+            return;
+        }
+        final int token = ++rendererProbeToken;
+        try {
+            webView.evaluateJavascript("1", value -> {
+                if (token != rendererProbeToken) return;
+                rendererProbeToken++; // 作废下面的超时分支
+                enterDsh("reenter");
+            });
+        } catch (Throwable ignored) {
+            // 抛异常本身就是「没回话」，交给超时分支处理。
+        }
+        uiHandler.postDelayed(() -> {
+            if (token != rendererProbeToken) return;
+            rendererProbeToken++;
+            lastRendererRecoveryAt = android.os.SystemClock.elapsedRealtime();
+            if (isDebugBuild()) {
+                android.util.Log.d("Dsh2PhoneWeb", "renderer not responding, recreate activity");
+            }
+            recreate();
+        }, RENDERER_PROBE_TIMEOUT_MS);
+    }
+
     /** 设置页切换「局域网直连」后，按新值切到直连或公网（无需杀进程）。 */
     private void applyLanDirectSetting(boolean enabled) {
         if (webView == null || pairing == null) return;
         if (!enabled && directOrigin != null) {
             // 正在直连：立刻切回公网，避免继续复用已建立的直连会话。
+            ++entryGeneration; // 作废在跑的直连决策
             stopLanWatch();
-            directOrigin = null;
-            directFp = null;
-            lanFallback = false;
-            activeOrigin = pairing.origin;
-            entryUrl = pairing.entryUrl();
-            injectCookies();
-            webView.loadUrl(entryUrl);
+            usePublicEntry();
+            hideBanner();
+            pageCommitted = false;
+            showLoading();
+            loadEntry(entryUrl, "setting-off");
         } else if (enabled && directOrigin == null) {
             // 从公网切回自动：重新做一次直连决策，命中则直连，否则仍走公网。
-            resolveDirectEntry();
+            enterDsh("setting-on");
         }
     }
 
@@ -935,6 +1087,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 pageCommitted = true;
                 pullRefresh.finishRefresh();
                 hideLoading();
+                onEntrySucceeded();
                 logPerf("commitVisible");
             }
 
@@ -948,6 +1101,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 pageCommitted = true;
                 pullRefresh.finishRefresh();
                 hideLoading();
+                onEntrySucceeded();
                 scheduleKeyboardSuppression();
                 logPerf("pageFinished");
                 uiHandler.postDelayed(() -> logPerf("settled"), 3000);
@@ -963,10 +1117,9 @@ public final class WebAppActivity extends AppCompatActivity {
                     pageFailed = true;
                     showBanner(R.string.web_auth_lost, R.string.web_repair, true, WebAppActivity.this::repair);
                 } else if (title.contains("电脑端连接中")) {
-                    // 隧道离线的中转页：HTTP 是 200，标题是唯一线索；标记失败让再次进入时自动重试。
-                    pageFailed = true;
-                    showBanner(R.string.web_offline, R.string.web_retry, false,
-                            WebAppActivity.this::reloadPage);
+                    // 隧道离线的中转页：HTTP 是 200，标题是唯一线索。这是「这台电脑端暂时
+                    // 连不上」，按入口失败处理——直连的回落公网，公网的按退避自动重试。
+                    onEntryFailed(R.string.web_offline);
                 }
             }
 
@@ -974,47 +1127,56 @@ public final class WebAppActivity extends AppCompatActivity {
             public void onReceivedHttpError(WebView view, WebResourceRequest request,
                                             android.webkit.WebResourceResponse errorResponse) {
                 if (!request.isForMainFrame()) return;
-                pageCommitted = false;
-                pageFailed = true;
                 pullRefresh.finishRefresh();
-                hideLoading();
                 int status = errorResponse.getStatusCode();
                 if (isDebugBuild()) {
                     android.util.Log.d("Dsh2PhoneWeb", "http " + status + " " + request.getUrl());
                 }
-                // 502 是直连边缘的“DSH 没应答”页，与公网 relay 的 503 同义。
                 if (status == 403) {
+                    // 直连边缘的 403 可能只是局域网门禁还没同步设备列表（公网仍然可用），
+                    // 先按入口失败回落一次；公网也 403 才是真的授权失效，才让用户重新配对。
+                    if (lastEntryDirect) {
+                        onEntryFailed(R.string.web_lan_fallback);
+                        return;
+                    }
+                    pageCommitted = false;
+                    pageFailed = true;
+                    hideLoading();
                     showBanner(R.string.web_auth_lost, R.string.web_repair, true, WebAppActivity.this::repair);
-                } else if (status == 503 || status == 502) {
-                    showBanner(R.string.web_offline, R.string.web_retry, false,
-                            WebAppActivity.this::reloadPage);
+                    return;
                 }
+                // 502 是直连边缘的「DSH 没应答」页，503 是公网 relay 的「电脑端连接中」页，
+                // 404 是 relay 在隧道半死时给出的空路由。三种都按入口失败统一处理——以前
+                // 这几个分支只弹横幅、不回落，页面就永久卡在死链路上，只能强杀 App。
+                onEntryFailed(status == 503 || status == 502 ? R.string.web_offline : R.string.err_network);
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (!request.isForMainFrame()) return;
-                pageCommitted = false;
-                pageFailed = true;
                 pullRefresh.finishRefresh();
-                hideLoading();
                 if (isDebugBuild()) {
                     android.util.Log.d("Dsh2PhoneWeb", "error " + request.getUrl()
                             + " code=" + error.getErrorCode() + " desc=" + error.getDescription());
                 }
-                // 直连会话中途断网（离开家 / Wi-Fi 切换）：静默回落公网，而不是报错。
-                if (directOrigin != null && isDirectUrl(request.getUrl().toString())) {
-                    lanFallback();
-                    return;
-                }
-                showBanner(R.string.err_network, R.string.web_retry, true,
-                        WebAppActivity.this::reloadPage);
+                // 直连会话中途断网（离开家 / Wi-Fi 切换）静默回落公网；公网也失败则退避重试。
+                onEntryFailed(R.string.err_network);
             }
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // 渲染进程被杀后这个 WebView 实例就废了：重建 Activity 拿一个新的 WebView，
+                // 而不是把用户丢回主页（那样下次进入还是同一个坏实例）。
                 Toast.makeText(WebAppActivity.this, R.string.generic_error, Toast.LENGTH_LONG).show();
-                finish();
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - lastRendererRecoveryAt < RENDERER_RECOVERY_GAP_MS) {
+                    // 半分钟内又挂：多半是渲染进程反复崩，再重建就是闪屏循环，先退出。
+                    finish();
+                    return true;
+                }
+                lastRendererRecoveryAt = now;
+                // 不在回调栈里直接重建：先让 WebViewClient 这轮回调退栈。
+                uiHandler.post(WebAppActivity.this::recreate);
                 return true;
             }
 
@@ -1029,7 +1191,7 @@ public final class WebAppActivity extends AppCompatActivity {
                         handler.proceed();
                     } else {
                         handler.cancel();
-                        lanFallback();
+                        onEntryFailed(R.string.web_lan_fallback);
                     }
                     return;
                 }
@@ -1463,6 +1625,9 @@ public final class WebAppActivity extends AppCompatActivity {
         uiHandler.removeCallbacks(suppressKeyboard);
         uiHandler.removeCallbacks(backTimeout);
         uiHandler.removeCallbacks(loadingTimeout);
+        uiHandler.removeCallbacks(entryRetryTick);
+        rendererProbeToken++;
+        entryPolicy.onSuccess();
         blankCheckToken++;
         backPending = false;
         lanExecutor.shutdownNow();
