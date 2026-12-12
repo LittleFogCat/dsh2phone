@@ -34,6 +34,7 @@ const rows = [
   { name: "DSH2PHONE_LAN_EDGE", value: env("DSH2PHONE_LAN_EDGE", "1"), note: "1 = LAN direct edge on (same-LAN phones skip the relay)" },
   { name: "DSH2PHONE_LAN_PORT", value: env("DSH2PHONE_LAN_PORT", "43220"), note: "LAN direct edge port" },
   { name: "allow invalid cert", value: env("DSH2PHONE_ALLOW_INVALID_CERT", "0"), note: "1 = skip TLS verification" },
+  { name: "app log dir", value: env("DSH2PHONE_APP_LOG_DIR", "") || join(REPO_ROOT, ".logs", "app"), note: "phone logs uploaded by /api/dsh2phone/appLogUpload" },
 ];
 
 let failed = 0;

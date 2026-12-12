@@ -166,6 +166,13 @@
     <string name="update_install_opening">Opening installer…</string>
     <string name="settings_check_update">Check for updates</string>
     <string name="settings_clear_cache">Clear page cache</string>
+    <string name="settings_upload_logs">Upload logs to PC</string>
+    <string name="settings_log_size_format">Local logs %1$s (kept while the PC is unreachable; the PC stores them under .logs/app/)</string>
+    <string name="settings_uploading">Uploading…</string>
+    <string name="settings_upload_ok">Uploaded %1$d chunk(s) / %2$s</string>
+    <string name="settings_upload_nothing">No local logs to upload yet</string>
+    <string name="settings_upload_failed">Upload failed: %1$s</string>
+    <string name="settings_upload_no_pairing">Not paired yet</string>
     <string name="settings_cache_cleared">Page cache cleared</string>
     <string name="settings_cache_size">Page cache: %1$s · %2$d files</string>
 

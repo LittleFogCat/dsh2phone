@@ -70,4 +70,7 @@ Thumbs.db
 .perf-*.mjs
 .tmp-*
 
+# ---- 手机上传来的 App 日志（含设备名，不入库） ------------------------------
+.logs/
+
 .relay-rolling-state/

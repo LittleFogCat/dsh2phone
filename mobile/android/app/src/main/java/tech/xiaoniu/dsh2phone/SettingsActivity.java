@@ -28,6 +28,7 @@ public final class SettingsActivity extends AppCompatActivity {
     private TextView host;
     private TextView device;
     private TextView cacheSize;
+    private TextView logStatus;
     private boolean updatingSwitch;
 
     @Override
@@ -35,6 +36,7 @@ public final class SettingsActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
         Bars.apply(this, findViewById(R.id.root));
+        AppLog.init(this);
         store = new PairStore(this);
         pairing = store.load();
 
@@ -122,12 +124,58 @@ public final class SettingsActivity extends AppCompatActivity {
             updateCacheSize();
             Toast.makeText(this, R.string.settings_cache_cleared, Toast.LENGTH_SHORT).show();
         });
+        logStatus = findViewById(R.id.settingsLogStatus);
+        updateLogStatus();
+        findViewById(R.id.uploadLogs).setOnClickListener(v -> uploadLogs());
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         updateCacheSize();
+        updateLogStatus();
+    }
+
+    /** 本机日志大小：用户点「上传」前应该知道有没有东西可传、占了多少空间。 */
+    private void updateLogStatus() {
+        if (logStatus == null) return;
+        logStatus.setText(getString(R.string.settings_log_size_format,
+                formatBytes(AppLog.totalBytes(this))));
+    }
+
+    /**
+     * 手动上传日志到电脑。
+     *
+     * 走公网中继而不是局域网直连：设置页没有 WebView 的证书锁定上下文，而公网链路的证书
+     * 是正常签发的，不需要额外处理。真连不上时日志也不会丢——它一直留在本机，下次再传。
+     */
+    private void uploadLogs() {
+        final Pairing current = pairing;
+        if (current == null) {
+            logStatus.setText(R.string.settings_upload_no_pairing);
+            return;
+        }
+        if (AppLog.totalBytes(this) <= 0L) {
+            logStatus.setText(R.string.settings_upload_nothing);
+            return;
+        }
+        logStatus.setText(R.string.settings_uploading);
+        AppLog.i("upload", "用户手动上传日志");
+        new Thread(() -> {
+            AppLogUploader.Result result = AppLogUploader.upload(
+                    getApplicationContext(), current, current.origin, false, null);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (result.ok) {
+                    String text = getString(R.string.settings_upload_ok,
+                            result.chunks, formatBytes(result.bytes));
+                    logStatus.setText(text);
+                    Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+                } else {
+                    logStatus.setText(getString(R.string.settings_upload_failed, result.error));
+                }
+            });
+        }, "dsh2phone-logup").start();
     }
 
     private void updateCacheSize() {

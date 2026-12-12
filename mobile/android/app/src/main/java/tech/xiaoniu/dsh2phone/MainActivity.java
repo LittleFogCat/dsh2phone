@@ -70,6 +70,8 @@ public final class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         Bars.apply(this, findViewById(R.id.root));
+        AppLog.init(this);
+        AppLog.i("app", "主页启动 " + AppIdentity.userAgent(this));
         store = new PairStore(this);
 
         MaterialToolbar toolbar = findViewById(R.id.toolbar);
@@ -390,6 +392,8 @@ public final class MainActivity extends AppCompatActivity {
                 Pairing latest = store.load();
                 if (latest == null || !latest.origin.equals(current.origin)) return;
                 setStatus(state);
+                AppLog.i("probe", "主页探活=" + state
+                        + (finalDirect != null ? " 直连=" + finalDirect.origin : " 无直连"));
                 if (finalDirect != null) {
                     statusText.setText(getString(R.string.status_online_direct));
                 }

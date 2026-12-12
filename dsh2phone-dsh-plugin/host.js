@@ -12,7 +12,7 @@
 // `qrcode` package as a PNG data URL for the Client to display.
 import { createRequire } from "node:module";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 // Loads <repo>/.env — every endpoint/secret below comes from there, never from
@@ -174,6 +174,25 @@ const FIELD_LABELS = {
 
 function issue(field, code, message) {
   return { field, code, message };
+}
+
+// ---------- app 日志落盘 ----------
+// 手机把本地 JSONL 日志分片传上来，这里按设备追加成 <repo>/.logs/app/<设备>-<文件>。
+// 路径从 REPO_ROOT 推出来，不写死本机绝对路径；DSH2PHONE_APP_LOG_DIR 可以覆盖。
+const APP_LOG_DIR = env("DSH2PHONE_APP_LOG_DIR", "") || join(REPO_ROOT, ".logs", "app");
+/** 单片 base64 上限：App 端按 48 KB 原始字节切，这里留一倍余量挡异常输入。 */
+const MAX_LOG_CHUNK_BASE64 = 256 * 1024;
+
+/**
+ * 文件名白名单：日志文件名来自网络请求，只允许字母/数字/点/下划线/横线。
+ * 挡住 `../` 之类的路径穿越——这个方法的入参对已配对设备是可信的，但不能只靠这个假设。
+ */
+function safeLabel(value) {
+  const text = String(value ?? "").trim();
+  if (text === "") return null;
+  const cleaned = text.replace(/[^A-Za-z0-9._-]/gu, "_").slice(0, 40);
+  if (cleaned === "" || cleaned === "." || cleaned === "..") return null;
+  return cleaned;
 }
 
 /** Validate the connection-critical fields; empty array means "ready to pair". */
@@ -769,6 +788,27 @@ class Dsh2PhoneService extends ServiceBase {
     await this.adminCall({ t: "devices.panic" }, "ok");
     return { ok: true };
   }
+
+  /**
+   * App 端日志上传：手机把本地日志分片传上来，这里落盘到电脑。
+   *
+   * 为什么放在插件而不是 relay：走的是已经配好对的 DSH 通道，公网中继和局域网直连都能到，
+   * 设备门禁、DSH cookie、直连证书指纹都现成，不需要给生产门禁加新协议。手机连不上电脑时
+   * 日志留在它本地，恢复后由 App 增量补传，所以这里只需要"追加"这一种语义，不做去重。
+   */
+  async appLogUpload(device, file, chunk) {
+    const label = safeLabel(device) ?? "device";
+    const name = safeLabel(file) ?? "app.log";
+    const base64 = typeof chunk === "string" ? chunk : "";
+    if (base64.length === 0) throw new Error("日志分片为空");
+    if (base64.length > MAX_LOG_CHUNK_BASE64) throw new Error("日志分片过大");
+    const buffer = Buffer.from(base64, "base64");
+    if (buffer.length === 0) throw new Error("日志分片解码失败");
+    mkdirSync(APP_LOG_DIR, { recursive: true });
+    const target = join(APP_LOG_DIR, `${label}-${name}`);
+    appendFileSync(target, buffer);
+    return { ok: true, file: target, bytes: buffer.length };
+  }
 }
 
 // The @Remote decorator needs a stage-3 method context; apply the same markers
@@ -833,6 +873,7 @@ if (HOST_API_READY) {
     "newTunnelKey",
     "probe",
     "healthCheck",
+    "appLogUpload",
   ]) {
     markRemote(Dsh2PhoneService, method);
   }

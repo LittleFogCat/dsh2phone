@@ -13,6 +13,42 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.9.0] - 2026-12-13
+
+### 变更
+
+- feat(mobile)：**手机 App 日志 + 上传到电脑**（Android 1.3.12 / versionCode 25）。起因是
+  上一轮排查「手机连不上、服务端零请求」时，服务端日志只能证明「没收到」，手机侧到底走了哪条
+  链路、WebView 报了什么错、渲染进程是不是卡死，全都看不到。
+- App 端新增 `AppLog`：一行一条 JSONL，环形保留 3 × 512 KB，**同步 flush**（崩溃/被杀时最后
+  几行往往正是要看的），同时镜像到 logcat。记录的事件：
+  - 入口：`决策 <原因> 允许直连=… 粘滞至=…`、`直连探活结果=… / 缓存地址=…`、
+    `导航 <原因> 直连=… → <地址>`、`直连不可用，回落公网`、`入口成功`；
+  - 失败：主框架网络错误（错误码 + 描述）、主框架 HTTP 状态、10 秒加载超时、看门狗判死、
+    直连证书指纹不匹配；
+  - WebView：页面已绘制、渲染进程退出（`didCrash`）、渲染进程 2.5 秒不回话而重建 Activity；
+  - 主页探活状态、每次启动的 UA（含机型与 App 版本）。
+- 脱敏：`AppLogFormat.sanitize()` 在写盘前抹掉 `dshdev=…` / `dsh-auth-*=…` / `?token=` /
+  `?code=` / `Bearer …`，并截断超长消息。日志要上传，绝不能带凭据。
+- 新增 `AppLogUploader`：把本地日志**增量**传给电脑。每个文件记住上次传到的偏移，失败不推进
+  ——所以「连不上时先存本地、恢复后自动补齐」是天然的，不需要在内存里排队；分片 48 KB（base64
+  后约 64 KB）。上传走 DSH 的 `/api/dsh2phone/appLogUpload`（插件新 Remote 方法
+  `appLogUpload`），公网中继与局域网直连都能用（直连按指纹锁证书，复用 `LanDirect.pinFingerprint`），
+  不新增 relay 协议、不改生产门禁。
+- 触发方式：App「设置」页新增**「上传日志到电脑」**（带本机日志大小与结果提示）；另外页面每次
+  正常打开后自动补传一次（10 分钟内最多一次）。
+- 电脑端落盘：`<repo>/.logs/app/<机型>-app.log`（可用 `DSH2PHONE_APP_LOG_DIR` 覆盖，已进
+  `.gitignore`）。新增 `tools/app-logs.mjs`：列文件 / `--list-tags` 看 tag 分布 / `-n 80` 看
+  末尾（自动把 JSONL 格式化成「时间 级别 tag 消息」）/ `--grep 关键字`。
+- 注意：新增 Remote 方法后**要禁用/启用一次插件（或重启 Desktop）**手机才传得进来；App 侧
+  上传是普通 `HttpURLConnection`，所以渲染进程卡死时也能手动传。
+- 验证：`:app:testDebugUnitTest` **83 项全绿**（新增 `AppLogFormatTest` 10 项：JSONL 形状、
+  时间戳格式、转义、cookie/查询串/Bearer 脱敏、超长截断、栈压成单行）；
+  `plugin-host-identity-check` 通过（`appLogUpload` 参数表 `device, file, chunk` 合规）；
+  `check-env` 与 `tools/app-logs.mjs` 正常。**真机步骤待复验**：进设置页点「上传日志到电脑」→
+  电脑上 `node tools/app-logs.mjs` 应出现 `<-机型>-app.log`；之后随便进出一次 DSH，日志里应多出
+  `entry` / `web` 两类记录。
+
 ## [1.8.1] - 2026-12-13
 
 ### 变更

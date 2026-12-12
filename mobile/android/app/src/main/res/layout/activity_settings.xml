@@ -502,6 +502,24 @@
                         app:icon="@drawable/ic_trash"
                         app:iconPadding="8dp"
                         app:iconTint="@color/text_secondary" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/uploadLogs"
+                        style="@style/Widget.Dsh2Phone.TextAction"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="0dp"
+                        android:text="@string/settings_upload_logs"
+                        app:iconPadding="8dp"
+                        app:iconTint="@color/text_secondary" />
+
+                    <TextView
+                        android:id="@+id/settingsLogStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:textColor="@color/text_tertiary"
+                        android:textSize="12sp" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

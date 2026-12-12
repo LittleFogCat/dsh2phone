@@ -258,9 +258,11 @@ public final class WebAppActivity extends AppCompatActivity {
     private final Runnable loadingTimeout = () -> {
         if (loadingView == null || loadingView.getVisibility() != View.VISIBLE) return;
         if (lastEntryDirect && !pageCommitted) {
+            AppLog.w("web", "加载超时 10s（直连页未 commit），按入口失败处理");
             onEntryFailed(R.string.web_lan_fallback);
             return;
         }
+        AppLog.w("web", "加载超时 10s（" + lastNavigatedUrl + "）");
         loadingHint.setText(R.string.web_loading_slow);
         loadingRetry.setVisibility(View.VISIBLE);
     };
@@ -501,6 +503,8 @@ public final class WebAppActivity extends AppCompatActivity {
                 SystemBarStyle.dark(Color.TRANSPARENT),
                 SystemBarStyle.dark(Color.TRANSPARENT));
         setContentView(R.layout.activity_web);
+        AppLog.init(this);
+        AppLog.i("app", "WebApp 启动 " + AppIdentity.userAgent(this));
         store = new PairStore(this);
         staticCache = new StaticCache(this);
         pairing = store.load();
@@ -611,6 +615,8 @@ public final class WebAppActivity extends AppCompatActivity {
         boolean directAllowed = EntryPolicy.directAllowed(
                 android.os.SystemClock.elapsedRealtime(), publicUntil,
                 lanDirectEnabledAtLoad && AppPrefs.lanDirectEnabled(this), manual);
+        AppLog.i("entry", "决策 " + reason + " 允许直连=" + directAllowed
+                + " 粘滞至=" + publicUntil + " 生成=" + generation);
         if (!directAllowed) {
             if (isDebugBuild()) {
                 android.util.Log.d("Dsh2PhoneWeb", "entry " + reason + ": public only");
@@ -639,6 +645,9 @@ public final class WebAppActivity extends AppCompatActivity {
                 if (capturedError != null && isDebugBuild()) {
                     android.util.Log.d("Dsh2PhoneWeb", "lan resolve failed: " + capturedError);
                 }
+                AppLog.i("lan", "直连探活结果=" + (result != null ? result.origin : "无")
+                        + " 缓存地址=" + (cachedOrigin == null ? "无" : cachedOrigin)
+                        + (capturedError == null ? "" : " 错误=" + capturedError));
                 if (result != null) useDirectEntry(result);
                 else usePublicEntry();
                 android.util.Log.d("Dsh2PhonePerf", "loadUrl +"
@@ -685,6 +694,7 @@ public final class WebAppActivity extends AppCompatActivity {
         lastEntryDirect = directOrigin != null;
         if (lastEntryDirect) startLanWatch();
         else stopLanWatch();
+        AppLog.i("entry", "导航 " + reason + " 直连=" + lastEntryDirect + " → " + url);
         if (isDebugBuild()) {
             android.util.Log.d("Dsh2PhoneWeb", "entry " + reason + " direct=" + lastEntryDirect + " " + url);
         }
@@ -704,6 +714,7 @@ public final class WebAppActivity extends AppCompatActivity {
         pageFailed = true;
         stopLanWatch();
         hideLoading();
+        AppLog.w("entry", "入口失败 直连=" + lastEntryDirect + " 地址=" + lastNavigatedUrl);
         if (isDebugBuild()) {
             android.util.Log.d("Dsh2PhoneWeb", "entry failed direct=" + lastEntryDirect
                     + " url=" + lastNavigatedUrl);
@@ -725,6 +736,7 @@ public final class WebAppActivity extends AppCompatActivity {
         // 一分钟内不再主动回直连：直连边缘通、但 DSH 自己没起来时，探活会一直命中，
         // 落点却仍然是 502，来回弹只会让页面更久打不开。
         publicUntil = EntryPolicy.stickPublic(android.os.SystemClock.elapsedRealtime());
+        AppLog.w("entry", "直连不可用，回落公网（粘滞 60s）");
         usePublicEntry();
         showBanner(R.string.web_lan_fallback, R.string.web_retry, false, () -> enterDsh("banner-retry"));
         pageCommitted = false;
@@ -744,6 +756,27 @@ public final class WebAppActivity extends AppCompatActivity {
         if (pageFailed) return;
         uiHandler.removeCallbacks(entryRetryTick);
         entryPolicy.onSuccess();
+        AppLog.i("entry", "入口成功 直连=" + lastEntryDirect + " 地址=" + lastNavigatedUrl);
+        maybeUploadLogs();
+    }
+
+    /**
+     * 页面正常起来后顺手把日志补传到电脑。
+     *
+     * 放在「成功之后」而不是失败当场：手机连不上电脑时日志根本传不出去，只能先留在本地，
+     * 等链路恢复了再补齐——这也正好覆盖「用户杀进程重开、然后才连上」的那种故障。
+     */
+    private void maybeUploadLogs() {
+        if (!AppLogUploader.dueForAutoUpload(this)) return;
+        final Pairing current = pairing;
+        final String origin = activeOrigin;
+        final boolean direct = directOrigin != null;
+        final String fp = direct ? directFp : null;
+        final Context app = getApplicationContext();
+        new Thread(() -> {
+            AppLogUploader.Result result = AppLogUploader.upload(app, current, origin, direct, fp);
+            if (!result.ok) AppLog.w("upload", "自动上传失败：" + result.error);
+        }, "dsh2phone-applog").start();
     }
 
     /** 直连页加载完成后开始看守：中途离开 Wi-Fi 时页面只会对死地址重试，靠这里回落公网。 */
@@ -779,6 +812,7 @@ public final class WebAppActivity extends AppCompatActivity {
                     if (isDebugBuild()) {
                         android.util.Log.d("Dsh2PhoneWeb", "lan watchdog: direct origin unreachable, fallback");
                     }
+                    AppLog.w("lan", "看门狗判定直连不可达（" + origin + "），回落公网");
                     onEntryFailed(R.string.web_lan_fallback);
                     return;
                 }
@@ -972,6 +1006,7 @@ public final class WebAppActivity extends AppCompatActivity {
             if (token != rendererProbeToken) return;
             rendererProbeToken++;
             lastRendererRecoveryAt = android.os.SystemClock.elapsedRealtime();
+            AppLog.w("web", "渲染进程 2.5s 没回话，重建 Activity");
             if (isDebugBuild()) {
                 android.util.Log.d("Dsh2PhoneWeb", "renderer not responding, recreate activity");
             }
@@ -1088,6 +1123,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 pullRefresh.finishRefresh();
                 hideLoading();
                 onEntrySucceeded();
+                AppLog.i("web", "页面已绘制 " + url);
                 logPerf("commitVisible");
             }
 
@@ -1132,6 +1168,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 if (isDebugBuild()) {
                     android.util.Log.d("Dsh2PhoneWeb", "http " + status + " " + request.getUrl());
                 }
+                AppLog.w("web", "主框架 HTTP " + status + " 直连=" + lastEntryDirect + " " + request.getUrl());
                 if (status == 403) {
                     // 直连边缘的 403 可能只是局域网门禁还没同步设备列表（公网仍然可用），
                     // 先按入口失败回落一次；公网也 403 才是真的授权失效，才让用户重新配对。
@@ -1159,6 +1196,9 @@ public final class WebAppActivity extends AppCompatActivity {
                     android.util.Log.d("Dsh2PhoneWeb", "error " + request.getUrl()
                             + " code=" + error.getErrorCode() + " desc=" + error.getDescription());
                 }
+                AppLog.e("web", "主框架网络错误 code=" + error.getErrorCode()
+                        + " desc=" + error.getDescription()
+                        + " 直连=" + lastEntryDirect + " " + request.getUrl());
                 // 直连会话中途断网（离开家 / Wi-Fi 切换）静默回落公网；公网也失败则退避重试。
                 onEntryFailed(R.string.err_network);
             }
@@ -1167,6 +1207,8 @@ public final class WebAppActivity extends AppCompatActivity {
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
                 // 渲染进程被杀后这个 WebView 实例就废了：重建 Activity 拿一个新的 WebView，
                 // 而不是把用户丢回主页（那样下次进入还是同一个坏实例）。
+                AppLog.e("web", "渲染进程退出 didCrash=" + (detail != null && detail.didCrash())
+                        + " 地址=" + lastNavigatedUrl);
                 Toast.makeText(WebAppActivity.this, R.string.generic_error, Toast.LENGTH_LONG).show();
                 long now = android.os.SystemClock.elapsedRealtime();
                 if (now - lastRendererRecoveryAt < RENDERER_RECOVERY_GAP_MS) {
@@ -1191,6 +1233,7 @@ public final class WebAppActivity extends AppCompatActivity {
                         handler.proceed();
                     } else {
                         handler.cancel();
+                        AppLog.w("lan", "直连证书指纹不匹配（" + error.getUrl() + "），回落公网");
                         onEntryFailed(R.string.web_lan_fallback);
                     }
                     return;

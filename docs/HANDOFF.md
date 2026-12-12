@@ -866,3 +866,46 @@ reset 当普通网络错误重新决策，所以生产门禁代码保持不动�
 蜂窝 → 12–16 秒内回落横幅出现并落到公网；② 开 Wi-Fi 后点横幅「重试」→ 回到直连；③ 隧道
 整体离线（电脑端断网）→ 页面每 15/30/60 秒自动重试，不再停在只会 reload 的坏页上；④ 反复
 进出 DSH → 每次都重新决策（logcat `Dsh2PhoneWeb` 里能看到 `entry <reason> direct=…`）。
+
+### 2026-12-13 Android 1.3.12 / 插件 1.9.0：手机 App 日志上传
+
+**背景**：排查 12-10 那次「手机连不上、服务端零请求」时，服务端日志只能证明"没收到"，手机
+侧究竟是走了直连还是公网、WebView 报的哪个错误码、渲染进程有没有卡死，全都看不到，只能靠
+推断。这一版把手机侧的关键事件变成可取证的东西。
+
+**App 侧**（`AppLog` / `AppLogFormat` / `AppLogUploader`）：
+
+- 一行一条 JSONL，环形保留 3 × 512 KB，写盘**同步 flush**（崩溃/被系统杀掉时最后几行往往
+  正是要看的），同时镜像 logcat（tag `Dsh2PhoneLog`）。
+- 记录：入口决策（`决策 <原因> 允许直连=… 粘滞至=…`）、直连探活结果与缓存地址、实际导航
+  地址与链路、回落公网、入口失败、入口成功、主框架网络错误码/描述、主框架 HTTP 状态、10 秒
+  加载超时、看门狗判死、证书指纹不符、页面已绘制、渲染进程退出（`didCrash`）、渲染进程 2.5 秒
+  不回话而重建 Activity、主页探活状态、启动 UA。
+- **脱敏**：`AppLogFormat.sanitize()` 抹掉 `dshdev=…` / `dsh-auth-*=…` / `?token=` / `?code=` /
+  `Bearer …`，并截断超长消息。日志要上传，带凭据就等于泄密。
+- **增量上传**：每个文件记住上次传到的偏移（SharedPreferences），失败不推进；分片 48 KB
+  （base64 后约 64 KB）。所以"连不上先存本地、恢复后补传"是天然的，不用内存排队。
+- 通道：`POST <origin><前缀>/api/dsh2phone/appLogUpload`，body 与
+  `tools/plugin-health-rpc.mjs` 同形状（`{type:"client-request", rpcId, method, payload:{args}}`），
+  带 `pairing.cookieHeader()`；公网用正常证书，直连用 `LanDirect.pinFingerprint` 锁指纹。
+  **没有新增 relay 协议**——这条路已经过设备门禁和 DSH cookie，配对失效它跟着失效。
+- 触发：设置页「上传日志到电脑」（普通 HttpURLConnection，渲染进程卡死时也能用）+
+  页面正常打开后自动补传（10 分钟最多一次）。
+
+**插件侧**（`appLogUpload(device, file, chunk)`）：
+
+- 落盘 `<repo>/.logs/app/<机型>-<文件>`，`DSH2PHONE_APP_LOG_DIR` 可覆盖，`.logs/` 已进
+  `.gitignore`。
+- 文件名走白名单 `[A-Za-z0-9._-]`（挡路径穿越），单片 base64 上限 256 KB。
+- 参数表必须是裸标识符（网关契约），`plugin-host-identity-check` 已覆盖。
+
+**取日志**：`node tools/app-logs.mjs` 列表 / `--list-tags` 看分布 / `-n 80` 看末尾（自动
+把 JSONL 拍成「时间 级别 tag 消息」）/ `--grep 入口失败` 过滤。
+
+**坑**：新增 Remote 方法后**必须禁用/启用一次插件或重启 Desktop**（host.js 在进程内），
+否则 App 上传会收到"电脑端未接受 …"；App 侧会把这句原样显示在设置页。
+
+**验证**：`:app:testDebugUnitTest` 83 项全绿（新增 `AppLogFormatTest` 10 项）；
+`:app:assembleRelease` 通过；APK 1.3.12 / versionCode 25 已发布 `/dsh2phone/`；dex 里已确认
+含 `appLogUpload` 与 `dsh2phone-applog`。**真机步骤待复验**：设置页点上传 → 电脑上
+`node tools/app-logs.mjs` 出现文件 → 进出一趟 DSH → 日志里多出 `entry` / `web` 记录。

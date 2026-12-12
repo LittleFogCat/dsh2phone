@@ -225,6 +225,7 @@ window.__ModuleLoader__.load({
         newTunnelKey: () => call('newTunnelKey'),
         probe: () => call('probe'),
         healthCheck: (refresh) => call('healthCheck', { refresh: refresh === true }),
+        appLogUpload: (device, file, chunk) => call('appLogUpload', { device, file, chunk }),
       };
     }
 

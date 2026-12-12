@@ -189,6 +189,7 @@ CLI 备用：`node tunnel/src/tunnel.mjs pair`（二维码打在终端 + Y/n 确
 | `DSH_CREDENTIALS_FILE` | 留空 = `~/.dsh/.credentials.yaml`（只读其中的 browser-session secret） |
 | `DSH_APP_DIR` | DSH Desktop 安装目录（插件从这里的 `@deepseek-ai/*` 解析原生类） |
 | `DSH2PHONE_HOME` / `DSH2PHONE_KEY_FILE` | 本机路径；`DSH2PHONE_KEY_FILE` 为空时用 `DSH_TUNNEL_KEY` |
+| `DSH2PHONE_APP_LOG_DIR` | 手机上传上来的 App 日志落盘目录，默认 `<repo>/.logs/app`（已进 `.gitignore`） |
 | `RELAY_DATA_PORT` / `RELAY_CONTROL_PORT` / `RELAY_STATE_DIR` / `RELAY_PUBLIC_PREFIX` | relay 运行时（服务器由 compose 提供） |
 | `DSH2PHONE_DOMAIN` / `DSH2PHONE_SERVER_IP` / `DSH2PHONE_SSH_*` | 仅文档与 nginx 模板引用 |
 
@@ -235,6 +236,33 @@ node tunnel/src/tunnel.mjs deny <id>   # 拉黑 / allow / remove / panic
 | `tools/gui-e2e.mjs` | 手机尺寸视口下的 GUI 冒烟（截图 `docs/gui-e2e.png`） | DSH 运行 + Edge |
 
 GUI 类脚本通过 Playwright 驱动本机 Edge（`channel: "msedge"`）访问 `http://127.0.0.1:43120`，并用 `~/.dsh/.credentials.yaml` 里的 secret 现场铸造登录 cookie。
+
+## App 日志（手机端）
+
+手机连不上电脑时，服务端一条请求都收不到——这时候唯一知道「手机上发生了什么」的地方就是
+App 自己。所以 App 会把关键事件写成本地 JSONL（环形保留 3 × 512 KB，一行一条，**自动脱敏
+cookie / token**）：
+
+- 入口决策：`决策 <原因> 允许直连=…`、`直连探活结果=…`、`导航 <原因> 直连=… → <地址>`；
+- 失败与恢复：主框架网络错误码/描述、主框架 HTTP 状态、10 秒加载超时、看门狗判死、
+  证书指纹不符、回落公网、入口成功；
+- WebView：页面已绘制、渲染进程退出（`didCrash`）、渲染进程 2.5 秒不回话而重建 Activity。
+
+上传路径不新开协议：经插件 Remote 方法 `appLogUpload` 落到本机 `<repo>/.logs/app/<机型>-app.log`。
+
+| 触发 | 说明 |
+|---|---|
+| App「设置」页 → **上传日志到电脑** | 手动，失败会显示原因；数据一直留在手机里，可以反复重试 |
+| 页面每次正常打开 | 自动补传（10 分钟内最多一次），增量续传：每个文件记住传到的偏移，失败不推进 |
+
+```powershell
+node tools/app-logs.mjs                # 列出收集到的日志文件与大小
+node tools/app-logs.mjs --list-tags    # 按 tag 统计，先看哪块在报错
+node tools/app-logs.mjs -n 80          # 看最后 80 行（已格式化成「时间 级别 tag 消息」）
+node tools/app-logs.mjs --grep 入口失败  # 关键字过滤
+```
+
+> 插件新增了 Remote 方法，**改完要禁用/启用一次插件或重启 Desktop**，手机上才传得进来。
 
 ## 安全模型
 
@@ -298,6 +326,7 @@ git tag v1.3.0 && git push origin v1.3.0             # 可选：打 tag
 | 扫码后重复新增设备 | 正常应去重；检查手机是否换了浏览器/UA |
 | App 内配对成功后 WebView 报网络错误 | relay 是否包含响应截断修复；`node tools/deploy-relay.mjs --check` 看 md5 |
 | App 扫码没反应 / 相机权限被拒 | 系统设置里给 `tech.xiaoniu.dsh2phone` 开相机权限 |
+| App 连不上、但服务端一条请求都收不到 | 先看手机日志：App「设置」页点**「上传日志到电脑」**，或页面正常打开一次后自动补传，然后 `node tools/app-logs.mjs --list-tags` / `-n 80` 看入口决策、WebView 报错码、渲染进程状态 |
 | 443 证书不匹配（IP 直连） | 要么签 IP 证书，要么临时 `DSH2PHONE_ALLOW_INVALID_CERT=1`；App 内可在设置页显式信任该主机 |
 
 ## 目录
