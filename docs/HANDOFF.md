@@ -1,6 +1,6 @@
 # dsh2phone 交接文档（新会话从这里开始）
 
-> 更新：2026-10-29
+> 更新：2026-12-15
 > 用途：交给新的"创造模式"会话继续开发。本文档自包含，不依赖原会话上下文。
 >
 > ⚠️ 本文档已脱敏：域名 → `<PUBLIC_DOMAIN>`、服务器 IP → `<SERVER_IP>`、SSH 账号/私钥 → `<SSH_USER>` / `<SSH_KEY>`、本机路径 → `<REPO_DIR>` / `<DSH_APP_DIR>`。真实值只在本机 `.env`（已被 `.gitignore` 忽略）。配置项一律以 `.env` 为准，代码里不再硬编码。
@@ -909,3 +909,56 @@ reset 当普通网络错误重新决策，所以生产门禁代码保持不动�
 `:app:assembleRelease` 通过；APK 1.3.12 / versionCode 25 已发布 `/dsh2phone/`；dex 里已确认
 含 `appLogUpload` 与 `dsh2phone-applog`。**真机步骤待复验**：设置页点上传 → 电脑上
 `node tools/app-logs.mjs` 出现文件 → 进出一趟 DSH → 日志里多出 `entry` / `web` 记录。
+
+### 2026-12-15 DSH 升级兼容性复核 + 手机网络切换仍卡住（已修）
+
+**DSH 升级兼容性（DSH NEXT 2.0.27-next / 内置 DSH 0.3.0-rc.1）**
+
+- `dsh2phone` 1.9.0 在新运行时正常激活，健康检查 5 项全绿；用真实网关验证了
+  `healthCheck` / 配对二维码（`pairStart`）/ 设备列表 / 设置页，账号菜单入口与弹窗均正常，
+  浏览器控制台无错误。对照 v0.3.0-alpha.1、v0.2.3-alpha.2 等升级指南，插件未使用被移除的
+  `rewind` 等接口；`typert` Remote 标记与网关签名检查通过。**本轮不需要改 host/client 代码**，
+  插件仅随发布升到 1.9.1。
+- 发现一个易误判的配置：本机 `.env` 的 `DSH_APP_DIR` 仍指向旧 `DSH Desktop\resources\app`
+  （0.2.1-rc.2）。运行时 `host.js` 的 `hostRequireRoots()` 先解析当前进程的 `resources/app.asar`，
+  所以插件用的是新 Host 的类；但 `plugin-smoke` / `plugin-config-check` 等普通 Node 脚本仍借旧
+  目录解析 `@deepseek-ai/*`。升级后判断兼容性**以真实网关和 GUI 结果为准**，不要只看这几个脚本。
+- DSH 0.3.0 的前端客户端包体积变大：本地页面抓取到的 `plugins/??` + `assets` 原始共
+  12,963,490 B，nginx gzip 后约 3.1 MB；4 Mbps 出口单次冷加载约 6–8 秒。这是手机切换链路后
+  “再次进入还要等很久”的放大因素，不是插件 API 不兼容。
+
+**现象与证据**
+
+- 2026-12-15 00:59（Asia/Shanghai）的 App 日志：从 Wi-Fi 切到移动网络后，局域网直连探活为
+  “无”，公网 `https://<PUBLIC_DOMAIN>/dsh/` 在 `00:59:46` 立即报
+  `net::ERR_NAME_NOT_RESOLVED`，随后手动重试、二次进入、15 秒自动重试都继续失败；
+  `01:00:23` 手机侧网络恢复后直连重新探到并打开。故障期间服务端没有收到 `/dsh/` 请求，
+  说明这次是**手机侧域名解析/网络尚未就绪**，不是 relay 或 DSH 故障。
+- 旧版 App 日志把 WebView 错误显示成 `code=***`：`AppLogFormat.sanitize()` 的通用
+  `code=` 规则误伤了错误码，导致排查时看不到 `-2`（`ERR_HOST_LOOKUP`）。
+- 除此之外，链路切换慢的代码根因是静态缓存键使用完整 URL（含 origin + `/dsh/` 前缀）：
+  直连缓存过 `12.9 MB` 前端后，回落到公网仍会全部 miss，只能重新下一次。
+
+**修复（Android 1.3.13 / versionCode 26，插件 1.9.1）**
+
+- `WebAppActivity` 注册 `ConnectivityManager` 默认网络回调（700ms 去抖）：
+  公网页处于失败态时，网络恢复后立即清掉 15/30/60 秒退避并重新走入口决策；直连页切到非局域网
+  传输（蜂窝）时立即探活一次，失败即回落，不再等 `LanWatchdog` 三次（约 12 秒）；后台切换在
+  `onResume` 补做。网络监听需要 `ACCESS_NETWORK_STATE`，已加入 Manifest。
+- 新增 `StaticCacheKey`：缓存键去掉 origin 和配对入口前缀（`/dsh/`），直连与公网共享同一份
+  `assets` / `plugins/??` 缓存；旧版按完整 URL 写入的缓存仍作为兜底命中。
+- 再次进入（`reenter`）按用户明确动作处理，不再被回落公网后的 60 秒「粘住公网」拦住。
+- WebView 主框架失败按错误码给出 DNS / 连接 / 超时专用横幅；日志脱敏只把 `?code=` / `&code=`
+  当作配对码，保留 `code=-2` 这类错误码。
+
+**验证与发布**
+
+- `:app:testDebugUnitTest` **91 项全绿**（新增 `StaticCacheKeyTest` 7 项、
+  `AppLogFormatTest` 1 项）；`:app:assembleRelease`（含 `lintVitalRelease`）通过；签名证书与
+  1.3.10 相同（`f555f87a…`），可覆盖安装。**本机 `adb devices` 为空，真机无线切换仍待复验**。
+- 已上传 `/dsh2phone/dsh2phone-1.3.13-release.apk`（2,420,873 B，sha256
+  `459bbba1…4a91`）与 `latest.json`（versionCode 26）；`dsh2phone-latest.apk` 同步更新
+  （上传前发现它停在 1.3.10，已一并修正）。公网下载的 APK sha256 与清单一致。
+- 真机复验步骤：装 1.3.13 → 直连状态关 Wi-Fi 开蜂窝：应在网络切换后约 1–2 秒内看到回落横幅
+  并落到公网；切回 Wi-Fi 后点横幅「重试」或重新进入应回到直连；若蜂窝侧仍解析不了域名，横幅会
+  明确提示 DNS 失败，此时需要在手机网络侧解决 DNS，或按 `docs/ip-feasibility.md` 做 IP 证书双栈。

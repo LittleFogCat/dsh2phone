@@ -13,6 +13,40 @@
 - **minor** — 新增向后兼容的能力：新标签/新 Remote 方法/新设置项/新的默认行为。
 - **patch** — 修复、UI 打磨、依赖升级、文档与工具调整。
 
+## [1.9.1] - 2026-12-15
+
+### 变更
+
+- fix(mobile)：**网络切换即时重试 + 直连/公网共享静态缓存**（Android 1.3.13 / versionCode 26）。
+  - 起因：2026-12-15 00:59 的 App 日志显示，手机从 Wi-Fi 切到蜂窝后走公网，`https://<PUBLIC_DOMAIN>/dsh/`
+    连续报 `net::ERR_NAME_NOT_RESOLVED`；当时局域网直连也探不到，App 只能每 15 秒退避重试，
+    用户再次进入仍是同样的长加载。服务端该时段没有任何 `/dsh/` 请求，DNS 失败发生在手机侧。
+  - 新增 `ConnectivityManager.registerDefaultNetworkCallback`（700ms 去抖）：默认网络恢复后若公网页
+    处于失败态，立即取消 15/30/60 秒退避并重新决策；直连页切到非局域网传输（蜂窝）时立即探活，
+    一次失败即回落公网，不再等看门狗三次；后台发生的切换在回到前台时补做。
+  - 新增 `StaticCacheKey`：静态资源缓存键去掉 origin 与 `/dsh/` 入口前缀，直连与公网共用同一份
+    `assets` / `plugins/??` 缓存（DSH 0.3.0 实测前端原始约 12.9 MB、gzip 约 3.1 MB），切换链路
+    不必重新下载整包；升级后仍兼容 1.3.12 及以前按完整 URL 写入的旧缓存条目。
+  - 再次进入（`reenter`）按用户明确动作处理，不再被回落公网后的 60 秒「粘住公网」挡住。
+  - WebView 主框架失败按错误码使用 DNS / 连接 / 超时文案，不再一律「网络请求失败」。
+  - 修正 `AppLogFormat.sanitize()` 把 `code=-2` 这种 WebView 错误码误当配对码脱敏成 `code=***`
+    的问题；`?code=…` / `&code=…` 仍会脱敏。
+  - 验证：`:app:testDebugUnitTest` **91 项全绿**（新增 `StaticCacheKeyTest` 7 项、
+    `AppLogFormatTest` 1 项）；`:app:assembleRelease`（含 `lintVitalRelease`）通过；APK 签名证书
+    与 1.3.10 一致（`f555f87a…`），可覆盖安装。真机无线切换仍待复验（本机 `adb devices` 为空）。
+  - 发布：`dsh2phone-1.3.13-release.apk`（2 420 873 B，sha256 `459bbba1…4a91`）与 `latest.json`
+    （versionCode 26）已上传 `/dsh2phone/`，`dsh2phone-latest.apk` 同步更新（此前它停在 1.3.10）；
+    公网下载后 sha256 校验一致。
+
+### 兼容性复核（DSH NEXT 2.0.27-next / DSH 0.3.0-rc.1）
+
+- `dsh2phone` 1.9.0 在新运行时正常激活：健康检查 5 项全绿；经真实网关调用 `healthCheck` /
+  配对二维码 / 设备列表 / 设置页均正常，账号菜单入口与弹窗无控制台错误。
+- 对照 v0.3.0-alpha.1、v0.2.3-alpha.2 等升级指南，插件未使用被移除的 `rewind` 等接口；
+  `typert` Remote 标记与网关签名检查通过。本轮不需要改 host/client 代码，仅随发布升到 1.9.1。
+- 注意：`.env` 的 `DSH_APP_DIR` 仍指向旧 DSH Desktop 的 `resources/app`（供普通 Node 测试脚本
+  解析 `@deepseek-ai/*`）；运行中的应用优先解析自身的 `resources/app.asar`，两者不影响。
+
 ## [1.9.0] - 2026-12-13
 
 ### 变更

@@ -18,9 +18,15 @@ final class AppLogFormat {
     /** dshdev=… / dsh-auth-xxx=… 这类 cookie。 */
     private static final Pattern COOKIE_PAIR =
             Pattern.compile("((?:dshdev|dsh-auth-[0-9A-Za-z_-]+)=)[^;\\s,]+");
-    /** ?token=… / &code=… / key=… 这类查询串里的凭据。 */
+    /**
+     * ?token=… / &code=… / key=… 这类查询串里的凭据。
+     *
+     * <p>只认 `?` / `&` 后面的 code，不能按单词边界匹配：WebView 的错误日志里
+     * `code=-2 desc=net::ERR_NAME_NOT_RESOLVED` 的 code 是错误码，不是配对码。
+     */
     private static final Pattern SECRET_QUERY =
-            Pattern.compile("((?:[?&]|\\b)(?:token|code|key|secret)=)[^&\\s,]+", Pattern.CASE_INSENSITIVE);
+            Pattern.compile("((?:[?&](?:token|code|key|secret)|\\b(?:token|secret|key))=)[^&\\s,]+",
+                    Pattern.CASE_INSENSITIVE);
     /** Authorization: Bearer xxx */
     private static final Pattern BEARER = Pattern.compile("(Bearer\\s+)[^\\s,]+");
 

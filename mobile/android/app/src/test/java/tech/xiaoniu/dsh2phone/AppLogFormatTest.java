@@ -62,6 +62,14 @@ public class AppLogFormatTest {
     }
 
     @Test
+    public void sanitizeKeepsWebViewErrorCode() {
+        String text = AppLogFormat.sanitize(
+                "主框架网络错误 code=-2 desc=net::ERR_NAME_NOT_RESOLVED https://relay.example/dsh/");
+        assertTrue(text.contains("code=-2 desc=net::ERR_NAME_NOT_RESOLVED"));
+        assertTrue(text.contains("https://relay.example/dsh/"));
+    }
+
+    @Test
     public void sanitizeRemovesBearerTokens() {
         String text = AppLogFormat.sanitize("Authorization: Bearer abc.def.ghi");
         assertFalse(text.contains("abc.def.ghi"));

@@ -21,11 +21,13 @@
 - **返回键**（1.2.1 起）：先关页面里的浮层（账户菜单、设置、模型选择、配对弹窗…，按 DSH 自己的 Escape 契约），没有浮层再走网页历史，最后回主页；同一浮层连按两次仍关不掉就直接回主页，不会把返回键卡住；
 - **返回动效**（1.3.5 起）：回主页改走 close 过渡——网页整屏向右滑出、主页从左侧回位（25% 视差），与进入方向（右→左）相反，不再像滑了两遍；
 - **局域网直连**（1.2.0 起）：检测到电脑端在同一个局域网时自动直连 PC 上的隧道 HTTPS 边缘，不再绕公网 relay；证书按 relay 转介的指纹锁定，探测失败/断网自动回落公网；
+- **网络切换自动恢复**（1.3.13 起）：监听系统默认网络变化。公网页失败时网络恢复立即重试并清掉 15/30/60 秒退避；直连页切到蜂窝后一次探活失败即回落，不再等看门狗三次（约 12 秒）；在后台发生的切换在回到前台时处理；
+- **静态资源跨链路复用**（1.3.13 起）：缓存键去掉 origin 与 `/dsh/` 前缀，直连与公网共用同一份前端资源，切换链路不用重新下载整包（DSH 0.3.0 实测原始约 12.9 MB、gzip 约 3.1 MB）；
 - **现代简洁视觉**（1.3.0 起）：统一中性灰阶 + 品牌蓝的设计令牌，主页/设置/配对页重做，浅色与深色一致；
 - **局域网直连开关**（1.2.2 起）：设置页可以关闭「局域网直连」；关闭后即使手机和电脑在同一局域网也强制走公网，便于验证公网链路或对比两条链路的性能；
 - 可以显式信任某个主机的证书（仅用于“IP 直连但证书签给域名”的应急场景，默认关闭）。
 
-包名：`tech.xiaoniu.dsh2phone`；应用名：`MobiDSH`（中文 `移鲸`）；版本：`1.3.10`（versionCode 23）。
+包名：`tech.xiaoniu.dsh2phone`；应用名：`MobiDSH`（中文 `移鲸`）；版本：`1.3.13`（versionCode 26）。
 
 ## 和现有链路的关系
 
@@ -59,6 +61,8 @@ App 内扫码
   成功横幅就自动收起（1.3.9 起），点「重试」会再走一次直连决策，回到家里 Wi-Fi 后不用重开 App。
 - 电脑端 deny/allow/remove/panic 通过 relay 的白名单广播实时同步到局域网边缘，
   直连与公网同时生效；直连流量不经过 relay，设备列表的“最后在线”只反映公网访问。
+- 1.3.13 起监听系统默认网络变化：直连页切到蜂窝时立即探活、一次失败即回落公网；公网失败页在
+  网络恢复时立即重试并清掉退避；静态资源缓存按相对路径跨入口共享，切换链路不再重新下载整包。
 - 下载：DownloadManager 无法锁定自签证书，直连同源下载会自动改写到公网等价地址再交给系统下载。
 - 电脑端开关：`.env` 的 `DSH2PHONE_LAN_EDGE=0` 关闭直连边缘；`DSH2PHONE_LAN_PORT` 改端口。
 
@@ -140,11 +144,11 @@ manifest 格式：
 
 ```json
 {
-  "versionCode": 20,
-  "versionName": "1.3.7",
-  "apkUrl": "dsh2phone-1.3.7-release.apk",
+  "versionCode": 26,
+  "versionName": "1.3.13",
+  "apkUrl": "dsh2phone-1.3.13-release.apk",
   "sha256": "<APK SHA-256>",
-  "size": 2408357,
+  "size": 2420873,
   "notes": "本次更新说明"
 }
 ```
@@ -179,7 +183,7 @@ manifest 格式：
 - **凭证加密**：`dshdev` 与 `dsh-auth-*` 用 Android Keystore AES-GCM 加密后写入私有 SharedPreferences；`allowBackup=false`，系统备份拿不走。
 - **WebView 锁 origin**：同 origin 才在 WebView 内导航；外链弹确认后用系统浏览器打开；`file://` 禁止；混合内容禁止；无 JS Bridge。配对正文即使被中间层截断，只要 header 里拿到 `dshdev` 就仍按成功处理，入口用 `/dsh/` 兜底。
 - **证书**：默认严格校验。只有用户在设置页（或证书错误弹窗）显式确认后，才对**该 origin**放开校验，并写入设置；随时可关。
-- **无统计/广告**，权限只有 `INTERNET` + `CAMERA`。
+- **无统计/广告**，权限只有 `INTERNET` + `ACCESS_NETWORK_STATE` + `CAMERA` + `REQUEST_INSTALL_PACKAGES`（后两个分别用于扫码和 App 内更新）。
 - 设备身份 UA 形如 `dsh2phone/1.1.7 (Android 14; Pixel 9; 1a2b3c4d)`，最后的哈希来自 Android ID，用于 relay 在没有 cookie 时按 UA 去重；不包含明文设备 ID。
 - 自动升级下载的 APK 必须与 manifest 的 `sha256`、`size` 完全一致才会交给安装器；APK URL 必须与 manifest 同 origin。
 
@@ -202,7 +206,7 @@ cd mobile/android
 .\gradlew.bat :app:testDebugUnitTest
 ```
 
-覆盖：配对 URL 校验、Set-Cookie 解析（含 `Expires` 逗号 / 多 cookie / Domain 校验）、HTML 提取、UA、PairingClient 的成功/过期/拒绝/503/500/取消/正文截断、局域网直连候选解析与指纹归一化、下拉阻尼/触发阈值，共 59 个用例。
+覆盖：配对 URL 校验、Set-Cookie 解析（含 `Expires` 逗号 / 多 cookie / Domain 校验）、HTML 提取、UA、PairingClient 的成功/过期/拒绝/503/500/取消/正文截断、局域网直连候选解析与指纹归一化、下拉阻尼/触发阈值、日志脱敏、静态缓存跨入口键，共 91 个用例。
 
 返回键的页面侧逻辑（提取 `WebAppActivity.BACK_DISMISS_JS` 用极简 DOM 夹具跑，不需要设备）：
 

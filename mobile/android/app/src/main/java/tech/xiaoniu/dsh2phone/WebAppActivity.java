@@ -7,6 +7,9 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
@@ -240,6 +243,12 @@ public final class WebAppActivity extends AppCompatActivity {
     private boolean lastEntryDirect;
     /** 入口决策代号：每次决策递增，异步探活回来时代号对不上就直接丢弃。 */
     private int entryGeneration;
+    /** 默认网络变化回调；Wi-Fi ↔ 蜂窝切换后立刻重试/回落，不用干等 15 秒退避。 */
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private final Runnable networkRecheck = this::onDefaultNetworkChanged;
+    private boolean activityResumed;
+    private boolean networkChangedWhilePaused;
+    private String lastNetworkLog = "";
     /** 失败后的自动重试排程与退避（纯逻辑，见 EntryPolicy）。 */
     private final EntryPolicy entryPolicy = new EntryPolicy();
     /** 再次进入时探活渲染进程的超时；不回话就重建 Activity（新的 WebView = 新的渲染进程）。 */
@@ -279,8 +288,13 @@ public final class WebAppActivity extends AppCompatActivity {
     private static final long LAN_WATCH_INTERVAL_MS = 4000;
     private static final int LAN_WATCH_TIMEOUT_MS = 2500;
     private final LanWatchdog lanWatchdog = new LanWatchdog();
-    private final Runnable lanWatchTick = this::probeLanOnce;
+    private final Runnable lanWatchTick = () -> probeLanOnce(false);
     private boolean lanWatchRunning;
+    /** 一次探活还没回来时网络又变了：记下「这次要快速判死」，等结果回来一起处理。 */
+    private boolean lanProbeInFlight;
+    private boolean lanProbeFailFast;
+    /** 开始/停止看守时递增；旧探活的回调晚到也不会影响新一轮。 */
+    private int lanGeneration;
     /** 本次加载是否允许局域网直连；设置页切换后由 onResume 处理。 */
     private boolean lanDirectEnabledAtLoad;
     private boolean sslDialogShown;
@@ -581,6 +595,7 @@ public final class WebAppActivity extends AppCompatActivity {
         });
 
         configureWebView();
+        registerNetworkWatch();
         webView.setOnTouchListener((v, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) userTouchedPage = true;
             return false;
@@ -611,7 +626,10 @@ public final class WebAppActivity extends AppCompatActivity {
         showLoading();
         // 用户主动点「重试」/ 手动改设置时不受「粘住公网」限制：那时他多半是刚走回家、
         // 想立刻回到局域网直连。自动重试才需要这段时间，避免直连/公网来回弹。
-        boolean manual = "banner-retry".equals(reason) || "setting-on".equals(reason);
+        // 再次进入、手点重试、改设置都是用户明确动作：不受「粘住公网」限制，回了家就该
+        // 立刻再探一次局域网。只有自动重试需要粘滞，避免直连/公网来回弹。
+        boolean manual = "banner-retry".equals(reason) || "setting-on".equals(reason)
+                || "reenter".equals(reason);
         boolean directAllowed = EntryPolicy.directAllowed(
                 android.os.SystemClock.elapsedRealtime(), publicUntil,
                 lanDirectEnabledAtLoad && AppPrefs.lanDirectEnabled(this), manual);
@@ -782,6 +800,9 @@ public final class WebAppActivity extends AppCompatActivity {
     /** 直连页加载完成后开始看守：中途离开 Wi-Fi 时页面只会对死地址重试，靠这里回落公网。 */
     private void startLanWatch() {
         if (directOrigin == null) return;
+        lanGeneration++;
+        lanProbeInFlight = false;
+        lanProbeFailFast = false;
         lanWatchdog.reset();
         lanWatchRunning = true;
         uiHandler.removeCallbacks(lanWatchTick);
@@ -790,12 +811,26 @@ public final class WebAppActivity extends AppCompatActivity {
 
     private void stopLanWatch() {
         lanWatchRunning = false;
+        lanGeneration++;
+        lanProbeInFlight = false;
+        lanProbeFailFast = false;
         uiHandler.removeCallbacks(lanWatchTick);
     }
 
-    /** 一次异步探活；连续 {@link LanWatchdog#DEFAULT_THRESHOLD} 次失败即回落公网。 */
-    private void probeLanOnce() {
+    /**
+     * 一次异步探活；连续 {@link LanWatchdog#DEFAULT_THRESHOLD} 次失败即回落公网。
+     *
+     * @param failFast 网络刚切到非局域网传输（蜂窝）时，一次失败就不用再等满三次
+     */
+    private void probeLanOnce(boolean failFast) {
         if (!lanWatchRunning || directOrigin == null || isFinishing() || isDestroyed()) return;
+        if (lanProbeInFlight) {
+            if (failFast) lanProbeFailFast = true;
+            return;
+        }
+        lanProbeInFlight = true;
+        lanProbeFailFast = failFast;
+        final int generation = lanGeneration;
         final String origin = directOrigin;
         final String fp = directFp;
         lanExecutor.execute(() -> {
@@ -807,8 +842,13 @@ public final class WebAppActivity extends AppCompatActivity {
             }
             final boolean alive = reachable;
             uiHandler.post(() -> {
+                // 一轮看守已经被停止/重启：旧结果作废，别让它判死新会话。
+                if (generation != lanGeneration) return;
+                boolean failNow = lanProbeFailFast;
+                lanProbeInFlight = false;
+                lanProbeFailFast = false;
                 if (!lanWatchRunning || directOrigin == null) return;
-                if (lanWatchdog.record(alive)) {
+                if (lanWatchdog.record(alive) || (failNow && !alive)) {
                     if (isDebugBuild()) {
                         android.util.Log.d("Dsh2PhoneWeb", "lan watchdog: direct origin unreachable, fallback");
                     }
@@ -919,6 +959,107 @@ public final class WebAppActivity extends AppCompatActivity {
         view.evaluateJavascript(THEME_SEND_JS, null);
     }
 
+    /**
+     * 监听默认网络变化。Wi-Fi 与蜂窝互切时系统会回调；Android 不会替 WebView 做
+     * 「从直连 origin 换到公网 origin」的决策，这一层必须由 App 自己补上。
+     */
+    private void registerNetworkWatch() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                scheduleNetworkRecheck();
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                scheduleNetworkRecheck();
+            }
+
+            @Override
+            public void onLost(Network network) {
+                scheduleNetworkRecheck();
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable t) {
+            networkCallback = null;
+            AppLog.w("net", "注册网络变化监听失败：" + t);
+        }
+    }
+
+    private void unregisterNetworkWatch() {
+        if (networkCallback == null) return;
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            try {
+                cm.unregisterNetworkCallback(networkCallback);
+            } catch (Throwable ignored) {
+                // Activity 销毁阶段尽力而为。
+            }
+        }
+        networkCallback = null;
+    }
+
+    /** 回调可能连续来（available + capabilities + lost）；压到一次，避免重复发入口请求。 */
+    private void scheduleNetworkRecheck() {
+        uiHandler.removeCallbacks(networkRecheck);
+        uiHandler.postDelayed(networkRecheck, 700);
+    }
+
+    private void onDefaultNetworkChanged() {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        if (!activityResumed) {
+            networkChangedWhilePaused = true;
+            return;
+        }
+        recheckNetworkNow();
+    }
+
+    /**
+     * 按当前默认网络重做一次网络相关的动作：
+     * - 公网页正失败：网络恢复后立刻取消退避重试，不等 15/30/60 秒；
+     * - 直连页健康：网络刚换成蜂窝就立刻探一次，失败即回落，不等看门狗 12 秒；
+     * - 公网页健康 / 离线：不打扰正在用的页面，等下一次变化或用户进入。
+     */
+    private void recheckNetworkNow() {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network active = cm == null ? null : cm.getActiveNetwork();
+        NetworkCapabilities caps = active == null || cm == null
+                ? null : cm.getNetworkCapabilities(active);
+        boolean online = caps != null
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        // VPN 下底层可能是 Wi-Fi，NetworkCapabilities 未必同时报 WIFI；把它算作局域网传输，
+        // 不用「非 Wi-Fi 就立刻判死」的捷径，交给探活结果决定。
+        boolean lanTransport = caps != null
+                && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+        String signature = (online ? "online" : "offline") + "|" + (lanTransport ? "lan" : "other");
+        if (!signature.equals(lastNetworkLog)) {
+            lastNetworkLog = signature;
+            AppLog.i("net", "网络变化 在线=" + online + " 局域网传输=" + lanTransport);
+        }
+        if (!online) return;
+        if (pageFailed) {
+            entryPolicy.onSuccess();
+            uiHandler.removeCallbacks(entryRetryTick);
+            publicUntil = 0;
+            AppLog.i("net", "网络恢复，立即重试入口");
+            enterDsh("network");
+            return;
+        }
+        if (directOrigin != null) {
+            uiHandler.removeCallbacks(lanWatchTick);
+            lanWatchdog.reset();
+            probeLanOnce(!lanTransport);
+        }
+    }
+
     private void scheduleKeyboardSuppression() {
         uiHandler.removeCallbacks(suppressKeyboard);
         uiHandler.postDelayed(suppressKeyboard, 180);
@@ -941,6 +1082,7 @@ public final class WebAppActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         Pairing latest = store.load();
         if (latest == null) {
             finish();
@@ -973,6 +1115,15 @@ public final class WebAppActivity extends AppCompatActivity {
             } else if (pageCommitted) {
                 // 后台回来偶发空白 surface：探一次 DOM，空了就重载。
                 checkBlankPage();
+            }
+        }
+        if (networkChangedWhilePaused) {
+            networkChangedWhilePaused = false;
+            // 失败态已经由上面的 reenterDsh 重新决策；这里补的是「健康直连页在后台
+            // 换到了蜂窝」：立刻探活，别等下一次 4 秒看门狗、更别等 12 秒。
+            if (reentered && !pageFailed
+                    && (banner == null || banner.getVisibility() != View.VISIBLE)) {
+                recheckNetworkNow();
             }
         }
     }
@@ -1034,6 +1185,7 @@ public final class WebAppActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         stopLanWatch();
         // 记下「离开过前台」：onResume 靠它区分首次进入和再次进入。
         resumedPaused = true;
@@ -1200,7 +1352,22 @@ public final class WebAppActivity extends AppCompatActivity {
                         + " desc=" + error.getDescription()
                         + " 直连=" + lastEntryDirect + " " + request.getUrl());
                 // 直连会话中途断网（离开家 / Wi-Fi 切换）静默回落公网；公网也失败则退避重试。
-                onEntryFailed(R.string.err_network);
+                onEntryFailed(networkErrorMessage(error));
+            }
+
+            /** WebView 的网络错误比通用「网络失败」更有指向性：DNS 失败要让用户知道是解析问题。 */
+            private int networkErrorMessage(WebResourceError error) {
+                if (error == null) return R.string.err_network;
+                switch (error.getErrorCode()) {
+                    case WebViewClient.ERROR_HOST_LOOKUP:
+                        return R.string.err_dns;
+                    case WebViewClient.ERROR_CONNECT:
+                        return R.string.err_connect;
+                    case WebViewClient.ERROR_TIMEOUT:
+                        return R.string.err_timeout;
+                    default:
+                        return R.string.err_network;
+                }
             }
 
             @Override
@@ -1352,7 +1519,15 @@ public final class WebAppActivity extends AppCompatActivity {
         if (!sameOrigin(uri)) return null;
 
         String url = uri.toString();
-        StaticCache.Entry hit = staticCache.get(url);
+        String cacheKey = StaticCacheKey.of(url, directOrigin != null,
+                pairing == null ? "/" : pairing.entryPath);
+        if (cacheKey == null) return null;
+        StaticCache.Entry hit = staticCache.get(cacheKey);
+        if (hit == null) {
+            // 1.3.12 及更早版本按完整 URL 写缓存；升级后的第一次加载沿用旧条目，
+            // 不用在慢速公网上把整份前端再下一次。
+            hit = staticCache.get(url);
+        }
         if (hit != null) {
             try {
                 InputStream in = new FileInputStream(hit.file);
@@ -1364,7 +1539,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 return null;
             }
         }
-        return fetchStatic(url, path);
+        return fetchStatic(url, cacheKey, path);
     }
 
     private static boolean isCacheablePath(String path, String fullUrl) {
@@ -1378,7 +1553,7 @@ public final class WebAppActivity extends AppCompatActivity {
                 || path.endsWith("/apple-touch-icon.png");
     }
 
-    private WebResourceResponse fetchStatic(String url, String path) {
+    private WebResourceResponse fetchStatic(String url, String cacheKey, String path) {
         final Pairing current = pairing;
         final String direct = directFp;
         if (current == null) return null;
@@ -1426,7 +1601,7 @@ public final class WebAppActivity extends AppCompatActivity {
                         new GZIPInputStream(new ByteArrayInputStream(body)), MAX_CACHE_ENTRY_BYTES);
                 if (body == null || body.length == 0) return null;
             }
-            staticCache.put(url, mime, body);
+            staticCache.put(cacheKey, mime, body);
             success = true;
             if (isDebugBuild()) {
                 android.util.Log.d("Dsh2PhoneCache", "MISS " + body.length + "B " + path);
@@ -1664,6 +1839,9 @@ public final class WebAppActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        activityResumed = false;
+        unregisterNetworkWatch();
+        uiHandler.removeCallbacks(networkRecheck);
         stopLanWatch();
         uiHandler.removeCallbacks(suppressKeyboard);
         uiHandler.removeCallbacks(backTimeout);

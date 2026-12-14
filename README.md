@@ -187,7 +187,7 @@ CLI 备用：`node tunnel/src/tunnel.mjs pair`（二维码打在终端 + Y/n 确
 | `DSH2PHONE_LAN_EDGE` | 局域网直连边缘开关，默认 `1`（`0` 关闭；详见下文“局域网直连”） |
 | `DSH2PHONE_LAN_PORT` | 局域网直连边缘监听端口，默认 `43220` |
 | `DSH_CREDENTIALS_FILE` | 留空 = `~/.dsh/.credentials.yaml`（只读其中的 browser-session secret） |
-| `DSH_APP_DIR` | DSH Desktop 安装目录（插件从这里的 `@deepseek-ai/*` 解析原生类） |
+| `DSH_APP_DIR` | 普通 Node 工具脚本定位 `@deepseek-ai/*` 的安装目录（DSH 2.x 运行中的应用会优先解析自身 `resources/app.asar`；此项仍是 `plugin-smoke` 等脚本的锚点） |
 | `DSH2PHONE_HOME` / `DSH2PHONE_KEY_FILE` | 本机路径；`DSH2PHONE_KEY_FILE` 为空时用 `DSH_TUNNEL_KEY` |
 | `DSH2PHONE_APP_LOG_DIR` | 手机上传上来的 App 日志落盘目录，默认 `<repo>/.logs/app`（已进 `.gitignore`） |
 | `RELAY_DATA_PORT` / `RELAY_CONTROL_PORT` / `RELAY_STATE_DIR` / `RELAY_PUBLIC_PREFIX` | relay 运行时（服务器由 compose 提供） |
